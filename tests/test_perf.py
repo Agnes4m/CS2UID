@@ -156,10 +156,66 @@ async def test_coalescer_exception_propagates():
 
 def test_coalescer_clear_cache():
     co = RequestCoalescer()
-    co._results["k1"] = 1
-    co._results["k2"] = 2
+
+    async def call():
+        return "v"
+
+    co._results["k1"] = ("v", time.monotonic() + 60)
+    co._results["k2"] = ("v", time.monotonic() + 60)
     co.clear_cache("k1")
     assert "k1" not in co._results
     assert "k2" in co._results
     co.clear_cache()
     assert len(co._results) == 0
+    assert co.get_cached("k2") is None
+
+
+@pytest.mark.asyncio
+async def test_coalescer_ttl_expires():
+    """缓存到期后必须重新请求, 不能把上游数据永久冻结。"""
+    co = RequestCoalescer(ttl=0.05)
+    call_count = 0
+
+    async def call():
+        nonlocal call_count
+        call_count += 1
+        return "v"
+
+    await co.get("k1", call)
+    await co.get("k1", call)
+    assert call_count == 1
+    await asyncio.sleep(0.08)
+    await co.get("k1", call)
+    assert call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_coalescer_does_not_cache_error_code():
+    """错误码(int)不缓存, 否则一次网络抖动会被缓存成整段时间的错误。"""
+    co = RequestCoalescer(ttl=60)
+    call_count = 0
+
+    async def call():
+        nonlocal call_count
+        call_count += 1
+        return -999
+
+    await co.get("k1", call)
+    await co.get("k1", call)
+    assert call_count == 2
+    assert co.get_cached("k1") is None
+
+
+@pytest.mark.asyncio
+async def test_coalescer_lru_eviction():
+    """条目数超过上限时按 LRU 淘汰最旧的一条。"""
+    co = RequestCoalescer(ttl=60, maxsize=2)
+
+    async def call():
+        return "v"
+
+    await co.get("k1", call)
+    await co.get("k2", call)
+    await co.get("k3", call)
+    assert co.get_cached("k1") is None
+    assert co.get_cached("k3") == "v"

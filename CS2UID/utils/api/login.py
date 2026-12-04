@@ -2,10 +2,13 @@
 
 import asyncio
 import io
+import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict, TypeGuard
 
+import httpx
 import qrcode
 from qrcode.constants import ERROR_CORRECT_L
 from qrcode.image.pil import PilImage
@@ -24,6 +27,7 @@ QR_TYPE = "1"
 WEBSITE = "pvp"
 POLL_INTERVAL = 2
 MAX_POLL_COUNT = 30
+MAX_CONSECUTIVE_FAILURES = 3
 
 # 上游二维码状态
 STATUS_WAITING = 1
@@ -31,6 +35,15 @@ STATUS_SCANNED = 2
 STATUS_EXPIRED = 3
 # 本地状态: 尚未申请二维码
 STATUS_NO_REQUEST = -1
+# 本地状态: 上游返回非 2xx
+STATUS_SERVICE_ERROR = -2
+
+# 固定文案, 上游响应体不回显给用户
+SERVICE_ERROR_MESSAGE = "登录服务返回异常，请稍后再试"
+NETWORK_ERROR_MESSAGE = "网络连接异常，请稍后再试"
+
+PollProgress = Callable[[int, int], Awaitable[None]]
+"""轮询进度回调: (当前次数, 总次数)。"""
 
 
 class QrAccountItem(TypedDict):
@@ -71,22 +84,36 @@ def _as_dict(value: object) -> dict[str, object] | None:
     return {str(key): item for key, item in value.items()}
 
 
-def _require_dict(value: object, context: str) -> dict[str, object]:
-    """把上游 JSON 收敛成字典，形状不对直接报错。"""
-    data = _as_dict(value)
-    if data is None:
-        raise ValueError(f"{context} 响应格式异常")
-    return data
-
-
-def _require_str(data: dict[str, object], key: str, context: str) -> str:
-    """取上游字符串字段，缺失或类型不对直接报错。"""
+def _opt_str(data: dict[str, object], key: str) -> str:
+    """取上游字符串字段，缺失或类型不对返回空串。"""
     if key not in data:
-        raise ValueError(f"{context} 响应缺少 {key} 字段")
+        return ""
     value = data[key]
     if not isinstance(value, str):
-        raise ValueError(f"{context} 响应 {key} 字段类型异常")
+        return ""
     return value
+
+
+def _parse_json_body(
+    resp: httpx.Response, context: str
+) -> dict[str, object] | None:
+    """解析上游 JSON，状态码异常或响应体非法时返回 None。"""
+    # 只记状态码不回显响应体, 避免上游错误页里的凭据进日志
+    if not 200 <= resp.status_code < 300:
+        logger.warning(
+            f"[CS2][QR] {context} 上游状态码异常: {resp.status_code}"
+        )
+        return None
+    try:
+        payload: object = resp.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        logger.warning(f"[CS2][QR] {context} 响应体不是合法 JSON")
+        return None
+    data = _as_dict(payload)
+    if data is None:
+        logger.warning(f"[CS2][QR] {context} 响应体不是 JSON 对象")
+        return None
+    return data
 
 
 def _is_qr_check_result(value: object) -> TypeGuard[QrCheckResult]:
@@ -177,7 +204,7 @@ class CS2Login:
         self.access_token: str | None = None
 
     async def apply_qr(self) -> str:
-        """申请二维码,返回 access_url。"""
+        """申请二维码,返回 access_url; 上游异常时返回空串。"""
         pool = get_pool()
         resp = await pool.request(
             "POST",
@@ -189,11 +216,17 @@ class CS2Login:
                 "website": WEBSITE,
             },
         )
-        root = _require_dict(resp.json(), "qrAuth/applyToken")
-        if "result" not in root:
-            raise ValueError("qrAuth/applyToken 响应缺少 result 字段")
-        result = _require_dict(root["result"], "qrAuth/applyToken.result")
-        qr_url = _require_str(result, "accessUrl", "qrAuth/applyToken.result")
+        root = _parse_json_body(resp, "qrAuth/applyToken")
+        if root is None:
+            return ""
+        result = _as_dict(root["result"]) if "result" in root else None
+        if result is None:
+            logger.warning("[CS2][QR] 申请二维码响应缺少 result 字段")
+            return ""
+        qr_url = _opt_str(result, "accessUrl")
+        if not qr_url:
+            logger.warning("[CS2][QR] 申请二维码响应缺少 accessUrl 字段")
+            return ""
 
         self.access_token = _extract_access_token(qr_url)
         logger.info(
@@ -218,14 +251,22 @@ class CS2Login:
             url=QR_CHECK_URL,
             json={"appId": APP_ID, "accessToken": self.access_token},
         )
-        root = _require_dict(resp.json(), "qrAuth/check")
+        root = _parse_json_body(resp, "qrAuth/check")
+        if root is None:
+            return QrCheckResult(
+                status=STATUS_SERVICE_ERROR,
+                token="",
+                accountItem=QrAccountItem(steamId=""),
+            )
         if "result" not in root:
             logger.warning("[CS2][QR] 状态响应缺少 result 字段")
             return _empty_qr_check_result()
         return _parse_qr_check_result(root["result"])
 
-    async def wait_for_scan(self) -> QRLoginResult:
-        """轮询等待扫码完成。"""
+    async def wait_for_scan(
+        self, on_wait: PollProgress | None = None
+    ) -> QRLoginResult:
+        """轮询等待扫码完成，单次网络异常只算本次失败。"""
         if not self.access_token:
             return QRLoginResult(
                 steam_id="",
@@ -234,10 +275,44 @@ class CS2Login:
                 message="access_token 不存在，请先调用 apply_qr",
             )
 
+        failures = 0
         for i in range(MAX_POLL_COUNT):
-            result = await self.check_qr_status()
-            status = result["status"]
+            try:
+                result = await self.check_qr_status()
+            except httpx.HTTPError as e:
+                failures += 1
+                logger.warning(
+                    f"[CS2][QR] 轮询网络异常({failures}/"
+                    f"{MAX_CONSECUTIVE_FAILURES}): {type(e).__name__}"
+                )
+                if failures >= MAX_CONSECUTIVE_FAILURES:
+                    return QRLoginResult(
+                        steam_id="",
+                        token="",
+                        success=False,
+                        message=NETWORK_ERROR_MESSAGE,
+                    )
+                await asyncio.sleep(POLL_INTERVAL)
+                continue
 
+            status = result["status"]
+            if status == STATUS_SERVICE_ERROR:
+                failures += 1
+                logger.warning(
+                    f"[CS2][QR] 上游服务异常({failures}/"
+                    f"{MAX_CONSECUTIVE_FAILURES})"
+                )
+                if failures >= MAX_CONSECUTIVE_FAILURES:
+                    return QRLoginResult(
+                        steam_id="",
+                        token="",
+                        success=False,
+                        message=SERVICE_ERROR_MESSAGE,
+                    )
+                await asyncio.sleep(POLL_INTERVAL)
+                continue
+
+            failures = 0
             if status == STATUS_SCANNED:
                 steam_id = result["accountItem"]["steamId"]
                 token = result["token"]
@@ -273,6 +348,8 @@ class CS2Login:
                 logger.debug(
                     f"[CS2][QR] 等待扫码... [{i + 1}/{MAX_POLL_COUNT}]"
                 )
+                if on_wait is not None:
+                    await on_wait(i + 1, MAX_POLL_COUNT)
             else:
                 logger.warning(f"[CS2][QR] 未知状态: {status}")
 
@@ -288,7 +365,14 @@ class CS2Login:
 
     async def login_by_qr(self) -> QRLoginResult:
         """完整二维码登录流程。"""
-        await self.apply_qr()
+        qr_url = await self.apply_qr()
+        if not qr_url:
+            return QRLoginResult(
+                steam_id="",
+                token="",
+                success=False,
+                message=SERVICE_ERROR_MESSAGE,
+            )
         return await self.wait_for_scan()
 
 

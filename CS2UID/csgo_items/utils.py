@@ -5,6 +5,7 @@ from PIL import Image
 
 from gsuid_core.bot import Bot
 from gsuid_core.data_store import get_res_path
+from gsuid_core.pool import to_thread
 from gsuid_core.utils.image.convert import convert_img
 
 from .message import (
@@ -32,17 +33,14 @@ def _normalize_tag(tag: str) -> str:
     return tag.replace("a", "A").replace("b", "B")
 
 
-async def black_match(tag_list: list[str]) -> str | Image.Image:
-    """按 地图 / 点位 / 目的点位 / 道具 四段匹配教学图。"""
-    if len(tag_list) != 4:
-        return "参数不正确，请输入【cs道具 地图名 点位 目的点位 烟/火/闪】"
-
-    map_alias, from_pos, to_pos, item_type = tag_list
-    from_pos = _normalize_tag(from_pos)
-    to_pos = _normalize_tag(to_pos)
-
-    tag_map = await find_map_key(map_alias)
-    img_map_path = res_img_path / "res" / tag_map
+def _black_match_sync(
+    map_name: str,
+    from_pos: str,
+    to_pos: str,
+    item_type: str,
+) -> str | Image.Image:
+    """扫描资源目录并拼接教学图, 全是同步 IO 与 PIL 操作。"""
+    img_map_path = res_img_path / "res" / map_name
     if not img_map_path.is_dir():
         return _NO_POINT_HINT
 
@@ -101,6 +99,22 @@ async def black_match(tag_list: list[str]) -> str | Image.Image:
                 paste_img = raw_img.resize((672, 375))
             img_out.paste(paste_img, (i * 672, index * 375))
     return img_out
+
+
+async def black_match(tag_list: list[str]) -> str | Image.Image:
+    """按 地图 / 点位 / 目的点位 / 道具 四段匹配教学图。"""
+    if len(tag_list) != 4:
+        return "参数不正确，请输入【cs道具 地图名 点位 目的点位 烟/火/闪】"
+
+    map_alias, from_pos, to_pos, item_type = tag_list
+    tag_map = await find_map_key(map_alias)
+    # 解码与拼图是 CPU 密集同步操作, 丢线程池避免卡住事件循环
+    return await to_thread(_black_match_sync)(
+        tag_map,
+        _normalize_tag(from_pos),
+        _normalize_tag(to_pos),
+        item_type,
+    )
 
 
 async def re_match(texts: str, bot: Bot) -> None:

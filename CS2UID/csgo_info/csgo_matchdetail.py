@@ -15,6 +15,7 @@ from .utils import (
     load_background,
     paste_img,
     save_img,
+    save_img_or_placeholder,
     simple_paste_img,
 )
 
@@ -123,7 +124,9 @@ async def draw_csgo_match_img(detail: MatchTotal) -> bytes | str:
         play_bg = await to_thread(_open_resized)(
             TEXTURE / "icon" / "main1.png", (700, 100)
         )
-        avatar_img = await save_img(player["avatar"], "avatar")
+        avatar_img = await save_img_or_placeholder(
+            player["avatar"], "avatar", (50, 50)
+        )
         head = await to_thread(avatar_img.resize)((50, 50))
         play_bg.paste(head, (25, 25), mask=head)
         await simple_paste_img(play_bg, "昵称", (100, 20))

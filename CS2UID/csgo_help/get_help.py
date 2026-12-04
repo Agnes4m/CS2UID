@@ -1,4 +1,5 @@
 import json
+from functools import cache
 from pathlib import Path
 
 import aiofiles
@@ -19,6 +20,7 @@ ICON = TEXT_PATH / "icon.png"
 _DEFAULT_HIGHLIGHT = 6
 
 
+@cache
 def _load_image(path: Path) -> Image.Image:
     """读图并转成 RGBA, 避免 PIL 一直持有文件句柄。"""
     with Image.open(path) as raw:

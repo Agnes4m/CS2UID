@@ -8,7 +8,12 @@ from typing import TypedDict
 
 from gsuid_core.logger import logger
 
-from ...database.models import CS2User
+from ...database.models import (
+    PLATFORM_5E,
+    PLATFORM_PF,
+    CredentialCandidate,
+    CS2User,
+)
 
 
 @dataclass
@@ -20,6 +25,18 @@ class CachedToken:
     platform: str  # 'pf' or '5e'
     expires_at: float  # 过期时间戳
     is_valid: bool = True
+
+    def is_expired(self) -> bool:
+        """检查是否过期"""
+        return time.time() > self.expires_at
+
+
+@dataclass
+class CredentialSnapshot:
+    """候选用户快照, 短 TTL 内复用, 避免每次请求都全表扫。"""
+
+    candidates: list[CredentialCandidate]
+    expires_at: float
 
     def is_expired(self) -> bool:
         """检查是否过期"""
@@ -44,14 +61,14 @@ class TokenManager:
     # Token缓存 (LRU, 有上限)
     _cache: OrderedDict[str, CachedToken] = OrderedDict()
 
+    # 候选用户快照 (短 TTL, 避免每次请求都全表扫)
+    _snapshots: dict[str, CredentialSnapshot] = {}
+
     # 缓存配置
     CACHE_TTL = 3600  # 缓存有效期1小时
     TOKEN_EXPIRY_BUFFER = 300  # 提前5分钟过期
     MAXSIZE = 1000  # 缓存条目上限，超出按 LRU 淘汰
-
-    # 平台标识
-    PLATFORM_PF = "pf"
-    PLATFORM_5E = "5e"
+    SNAPSHOT_TTL = 60  # 候选快照有效期60秒
 
     @classmethod
     def _make_cache_key(cls, uid: str, platform: str) -> str:
@@ -92,9 +109,9 @@ class TokenManager:
             f"[CS2][TokenCache] 缓存未命中，查数据库 uid={uid[:4]}***"
         )
 
-        if platform == cls.PLATFORM_PF:
+        if platform == PLATFORM_PF:
             token = await CS2User.get_user_cookie_by_uid(uid)
-        elif platform == cls.PLATFORM_5E:
+        elif platform == PLATFORM_5E:
             token = await CS2User.get_user_stoken_by_uid(uid)
         else:
             token = None
@@ -114,43 +131,79 @@ class TokenManager:
         return token
 
     @classmethod
+    async def _get_candidates(cls, platform: str) -> list[CredentialCandidate]:
+        """取候选用户, 快照未过期时直接复用。"""
+        snapshot = cls._snapshots.get(platform)
+        if snapshot is not None and not snapshot.is_expired():
+            return snapshot.candidates
+
+        candidates = await CS2User.list_credential_candidates(platform)
+        cls._snapshots[platform] = CredentialSnapshot(
+            candidates=candidates,
+            expires_at=time.time() + cls.SNAPSHOT_TTL,
+        )
+        logger.debug(
+            f"[CS2][TokenCache] 刷新候选快照 platform={platform} "
+            f"count={len(candidates)}"
+        )
+        return candidates
+
+    @classmethod
+    def _drop_candidate(
+        cls, platform: str, candidate: CredentialCandidate
+    ) -> None:
+        """把失效候选从快照摘掉, 下次不再重复校验。"""
+        snapshot = cls._snapshots.get(platform)
+        if snapshot is None:
+            return
+        snapshot.candidates = [
+            item
+            for item in snapshot.candidates
+            if not (
+                item.user_id == candidate.user_id
+                and item.bot_id == candidate.bot_id
+            )
+        ]
+
+    @classmethod
     async def get_random_token(
         cls, platform: str = PLATFORM_PF
     ) -> list[str] | None:
         """
-        获取随机有效token（用于不需要特定用户的场景）
-        保持原有random.choice的行为
+        随机取一个可用凭据
+
+        逐个校验候选, 命中即返回; 全部无效时返回 None
         """
-        user_list = await CS2User.get_all_user()
-        if not user_list:
-            logger.warning("[CS2][TokenCache] 数据库中无用户")
+        candidates = await cls._get_candidates(platform)
+        if not candidates:
+            logger.warning("[CS2][TokenCache] 无可用凭据用户")
             return None
 
-        user = random.choice(user_list)
-
-        if platform == cls.PLATFORM_5E:
-            token = await CS2User.get_user_stoken_by_user_id(
-                user.user_id, user.bot_id
-            )
-            if token is None:
-                logger.warning(
-                    f"[CS2][TokenCache] 用户 {user.user_id} 无5E stoken"
+        order = list(candidates)
+        random.shuffle(order)
+        for candidate in order:
+            if platform == PLATFORM_5E:
+                token = await CS2User.get_user_stoken_by_user_id(
+                    candidate.user_id, candidate.bot_id
                 )
-                return None
-            return [user.user_id, token]
+                if token is None:
+                    cls._drop_candidate(platform, candidate)
+                    continue
+                return [candidate.user_id, token]
 
-        if user.uid is None:
-            logger.warning("[CS2][TokenCache] 随机选中的用户无uid")
-            return None
+            if not candidate.uid:
+                cls._drop_candidate(platform, candidate)
+                continue
 
-        token = await cls.get_token(user.uid, platform)
-        if token is None:
-            logger.warning(
-                f"[CS2][TokenCache] 用户 {user.uid[:4]}*** 无有效token"
-            )
-            return None
+            token = await cls.get_token(candidate.uid, platform)
+            if token is None:
+                cls._drop_candidate(platform, candidate)
+                continue
 
-        return [user.uid, token]
+            return [candidate.uid, token]
+
+        logger.warning("[CS2][TokenCache] 候选用户均无可用凭据")
+        return None
 
     @classmethod
     def invalidate(cls, uid: str, platform: str = PLATFORM_PF) -> None:

@@ -95,8 +95,22 @@
 
 ### 性能
 - HTTP 请求统一走 `utils/api/perf/pool.py:ConnectionPool`(HTTP/2 + keepalive)
+- **HTTP/2 按可用性开启**:Core 只声明裸 `httpx`,缺 `h2` 时 `httpx.AsyncClient(http2=True)` 会直接抛 `ImportError` 导致全部 API 不可用;用 `find_spec("h2")` 探测后再决定
 - 缓存使用 `utils/cache.py:cs2_cache`(内存 TTL)
 - 同 key 并发请求走 `utils/api/perf/coalescer.py:RequestCoalescer`
+- **合并器必须设 TTL 与 LRU 上限**:无 TTL 会把 GET 响应永久冻结成旧快照;错误码(int)不入缓存
+- 图片下载走 `csgo_info/utils.py` 的共享连接池 + `Semaphore(6)`,**不要在循环里新建 `AsyncClient`**,也不要无上限 `gather`
+
+### 网络请求
+- 第三方响应**必须先判状态码**(2xx 才继续),非 2xx 只记状态码、**不要回显响应体**
+- `httpx.HTTPError` 必须捕获并转成业务错误码,不要让它冒泡到 handler(用户会看到 Python 栈)
+- 轮询类请求要容忍单次网络抖动(连续失败上限 3 次),不要一次抖动就中断整场流程
+- **不要硬编码设备指纹 / 用户标识**:请求头里的 `device` 之类必须按进程随机生成
+
+### 登录与凭据
+- 凭据类指令必须 `area="DIRECT"`,只在私聊触发
+- 扫码登录的凭据与绑定要写在**同一事务**里(`CS2User.save_login_result`),避免"登录成功但绑定丢失"
+- 日志里只记指纹(`token_fingerprint`)与掩码,不要打印 JWT payload / 完整响应体
 
 ### 数据库
 - 迁移 SQL 放 `utils/database/migrations.py` 的 `MIGRATIONS` 元组,由 `register_migrations()` 追加到 `exec_list`
@@ -108,6 +122,14 @@
 - 定时提醒走 `gsuid_core.subscribe:gs_subscribe`,**不要遍历 `gss.active_bot` 硬推**
 - `task_name` 用带前缀的业务名(如 `CS2UID比赛提醒`),订阅状态存在核心 `Subscribe` 表,不要自己维护 JSON
 - 订阅类任务用 `scheduler.add_job(..., id=..., replace_existing=True)`;重排任务挂 `@on_core_start`,不要在模块导入期执行
+- **job id 与删除都要带 bot_id**:框架 `delete_subscribe(single)` 只按 `task_name+uid+user_id` 过滤,不含 bot_id → 会误删别的 bot 的同名订阅;逐行删要用 `Subscribe.delete_row(id=row.id)`
+- **推送失败不要删订阅**:`Subscribe.send` 返回 0 才是成功,-1 是解析不到 bot;失败要重试(间隔 + 次数上限),超限才放弃
+
+### 资源下载
+- 下载完成后**必须重建道具索引**(`csgo_items.build_directory_index`),否则新下载的道具要等 core 重启才能查
+- 框架 `download_all_file` 不回传成功与否,下载后要自己校验落盘文件数再决定回什么文案
+- 下载要可重入(并发锁),避免连点两次并发下载几百个文件
+- "还没下载过"(目录不存在)与"下载了但目录是空的"要分开提示
 
 ## 常用命令
 ```bash

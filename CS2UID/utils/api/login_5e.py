@@ -23,11 +23,20 @@ MY_V2_URL = "https://app.5eplay.com/api/app/my_v2"
 
 POLL_INTERVAL = 2
 MAX_POLL_COUNT = 30
+MAX_CONSECUTIVE_FAILURES = 3
 
 # 扫码状态
 POLL_STATUS_TIMEOUT = 0
 POLL_STATUS_SCANNED = 2
 POLL_STATUS_NO_KEY = -1
+# 本地状态: 上游返回非 2xx
+POLL_STATUS_SERVICE_ERROR = -2
+# 本地状态: 连续网络异常
+POLL_STATUS_NETWORK_ERROR = -3
+
+# 固定文案, 上游响应体不回显给用户
+SERVICE_ERROR_MESSAGE = "登录服务返回异常，请稍后再试"
+NETWORK_ERROR_MESSAGE = "网络连接异常，请稍后再试"
 
 
 _HEADERS = {
@@ -69,6 +78,10 @@ class PollResult:
             return "扫码成功"
         if self.status == POLL_STATUS_NO_KEY:
             return "key 不存在，请先申请二维码"
+        if self.status == POLL_STATUS_SERVICE_ERROR:
+            return SERVICE_ERROR_MESSAGE
+        if self.status == POLL_STATUS_NETWORK_ERROR:
+            return NETWORK_ERROR_MESSAGE
         return "扫码超时，请重新操作"
 
 
@@ -101,35 +114,39 @@ def _as_dict(value: object) -> dict[str, object] | None:
     return {str(key): item for key, item in value.items()}
 
 
-def _require_dict(value: object, context: str) -> dict[str, object]:
-    """把上游 JSON 收敛成字典，形状不对直接报错。"""
-    data = _as_dict(value)
+def _opt_str(data: dict[str, object], key: str) -> str:
+    """取上游字符串字段，缺失或类型不对返回空串。"""
+    if key not in data:
+        return ""
+    value = data[key]
+    if not isinstance(value, str):
+        return ""
+    return value
+
+
+def _parse_json_body(
+    resp: httpx.Response, context: str
+) -> dict[str, object] | None:
+    """解析上游 JSON，状态码异常或响应体非法时返回 None。"""
+    # 只记状态码不回显响应体, 避免上游错误页里的凭据进日志
+    if not 200 <= resp.status_code < 300:
+        logger.warning(
+            f"[CS2][5E] {context} 上游状态码异常: {resp.status_code}"
+        )
+        return None
+    try:
+        payload: object = resp.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        logger.warning(f"[CS2][5E] {context} 响应体不是合法 JSON")
+        return None
+    data = _as_dict(payload)
     if data is None:
-        raise ValueError(f"{context} 响应格式异常")
+        logger.warning(f"[CS2][5E] {context} 响应体不是 JSON 对象")
+        return None
     return data
 
 
-def _require_str(data: dict[str, object], key: str, context: str) -> str:
-    """取上游字符串字段，缺失或类型不对直接报错。"""
-    if key not in data:
-        raise ValueError(f"{context} 响应缺少 {key} 字段")
-    value = data[key]
-    if not isinstance(value, str):
-        raise ValueError(f"{context} 响应 {key} 字段类型异常")
-    return value
-
-
-def _require_int(data: dict[str, object], key: str, context: str) -> int:
-    """取上游整数字段，缺失或类型不对直接报错。"""
-    if key not in data:
-        raise ValueError(f"{context} 响应缺少 {key} 字段")
-    value = data[key]
-    if not isinstance(value, int):
-        raise ValueError(f"{context} 响应 {key} 字段类型异常")
-    return value
-
-
-def _decode_jwt_payload(token: str) -> dict[str, object]:
+def decode_jwt_payload(token: str) -> dict[str, object]:
     """从JWT payload中提取完整内容 (不验签)。"""
     parts = token.split(".")
     if len(parts) < 2:
@@ -156,9 +173,9 @@ def _decode_jwt_payload(token: str) -> dict[str, object]:
     return data
 
 
-def _decode_jwt_uid(token: str) -> str:
+def decode_jwt_uid(token: str) -> str:
     """从JWT payload中提取 uid (不验签)。"""
-    payload = _decode_jwt_payload(token)
+    payload = decode_jwt_payload(token)
     if "uid" not in payload:
         return ""
     uid = payload["uid"]
@@ -175,27 +192,41 @@ class CS25ELogin:
         self._unique_id: str = ""
 
     async def apply_qr(self) -> QRCodeResult:
+        """申请二维码,失败时返回 key 为空的 QRCodeResult。"""
         self._unique_id = str(uuid.uuid4())
         pool = get_pool()
-        resp = await pool.request(
-            "POST",
-            url=QR_APPLY_URL,
-            data={"unique_id": self._unique_id},
-            headers=_HEADERS,
-        )
-        root = _require_dict(resp.json(), "5E 申请二维码")
-        if "data" not in root:
-            raise ValueError("5E 申请二维码响应缺少 data 字段")
-        result = _require_dict(root["data"], "5E 申请二维码.data")
-        self._key = _require_str(result, "key", "5E 申请二维码.data")
-        qr_code = _require_str(result, "qr_code", "5E 申请二维码.data")
+        try:
+            resp = await pool.request(
+                "POST",
+                url=QR_APPLY_URL,
+                data={"unique_id": self._unique_id},
+                headers=_HEADERS,
+            )
+        except httpx.HTTPError as e:
+            logger.warning(f"[CS2][5E] 申请二维码网络异常: {type(e).__name__}")
+            return QRCodeResult(key="", qr_code_bytes=b"")
+
+        root = _parse_json_body(resp, "申请二维码")
+        if root is None:
+            return QRCodeResult(key="", qr_code_bytes=b"")
+        result = _as_dict(root["data"]) if "data" in root else None
+        if result is None:
+            logger.warning("[CS2][5E] 申请二维码响应缺少 data 字段")
+            return QRCodeResult(key="", qr_code_bytes=b"")
+        self._key = _opt_str(result, "key")
+        if not self._key:
+            logger.warning("[CS2][5E] 申请二维码响应缺少 key 字段")
+            return QRCodeResult(key="", qr_code_bytes=b"")
+        qr_code = _opt_str(result, "qr_code")
         if "base64," not in qr_code:
-            raise ValueError("5E 申请二维码.qr_code 缺少 base64 前缀")
+            logger.warning("[CS2][5E] 申请二维码 qr_code 缺少 base64 前缀")
+            return QRCodeResult(key="", qr_code_bytes=b"")
         b64 = qr_code.split("base64,", 1)[1]
         try:
             img_bytes = base64.b64decode(b64)
-        except (binascii.Error, ValueError) as e:
-            raise ValueError("5E 二维码 base64 解码失败") from e
+        except (binascii.Error, ValueError):
+            logger.warning("[CS2][5E] 二维码 base64 解码失败")
+            return QRCodeResult(key="", qr_code_bytes=b"")
         logger.info(
             "[CS2][5E] 申请二维码成功, key 指纹: "
             f"{token_fingerprint(self._key)}"
@@ -203,6 +234,7 @@ class CS25ELogin:
         return QRCodeResult(key=self._key, qr_code_bytes=img_bytes)
 
     async def check_qr_status(self) -> int:
+        """检查扫码状态,上游异常时返回 POLL_STATUS_SERVICE_ERROR。"""
         if not self._key:
             return POLL_STATUS_NO_KEY
         pool = get_pool()
@@ -212,21 +244,56 @@ class CS25ELogin:
             data={"key": self._key},
             headers=_HEADERS,
         )
-        root = _require_dict(resp.json(), "5E 扫码状态")
-        if "data" not in root:
-            raise ValueError("5E 扫码状态响应缺少 data 字段")
-        result = _require_dict(root["data"], "5E 扫码状态.data")
-        return _require_int(result, "status", "5E 扫码状态.data")
+        root = _parse_json_body(resp, "扫码状态")
+        if root is None:
+            return POLL_STATUS_SERVICE_ERROR
+        result = _as_dict(root["data"]) if "data" in root else None
+        if result is None:
+            logger.warning("[CS2][5E] 扫码状态响应缺少 data 字段")
+            return POLL_STATUS_SERVICE_ERROR
+        if "status" not in result:
+            logger.warning("[CS2][5E] 扫码状态响应缺少 status 字段")
+            return POLL_STATUS_SERVICE_ERROR
+        raw_status = result["status"]
+        if not isinstance(raw_status, int) or isinstance(raw_status, bool):
+            logger.warning("[CS2][5E] 扫码状态 status 字段类型异常")
+            return POLL_STATUS_SERVICE_ERROR
+        return raw_status
 
     async def wait_for_scan(self) -> PollResult:
-        """轮询扫码状态。"""
+        """轮询扫码状态，单次网络异常只算本次失败。"""
+        failures = 0
         for i in range(MAX_POLL_COUNT):
-            status = await self.check_qr_status()
+            try:
+                status = await self.check_qr_status()
+            except httpx.HTTPError as e:
+                failures += 1
+                logger.warning(
+                    f"[CS2][5E] 轮询网络异常({failures}/"
+                    f"{MAX_CONSECUTIVE_FAILURES}): {type(e).__name__}"
+                )
+                if failures >= MAX_CONSECUTIVE_FAILURES:
+                    return PollResult(status=POLL_STATUS_NETWORK_ERROR)
+                await asyncio.sleep(POLL_INTERVAL)
+                continue
+
             if status == POLL_STATUS_SCANNED:
                 logger.info("[CS2][5E] 扫码成功")
                 return PollResult(status=POLL_STATUS_SCANNED)
             if status == POLL_STATUS_NO_KEY:
                 return PollResult(status=POLL_STATUS_NO_KEY)
+            if status == POLL_STATUS_SERVICE_ERROR:
+                failures += 1
+                logger.warning(
+                    f"[CS2][5E] 上游服务异常({failures}/"
+                    f"{MAX_CONSECUTIVE_FAILURES})"
+                )
+                if failures >= MAX_CONSECUTIVE_FAILURES:
+                    return PollResult(status=POLL_STATUS_SERVICE_ERROR)
+                await asyncio.sleep(POLL_INTERVAL)
+                continue
+
+            failures = 0
             logger.debug(f"[CS2][5E] 等待扫码... [{i + 1}/{MAX_POLL_COUNT}]")
             await asyncio.sleep(POLL_INTERVAL)
         return PollResult(status=POLL_STATUS_TIMEOUT)
@@ -247,15 +314,25 @@ class CS25ELogin:
                 headers=_HEADERS,
             )
         except httpx.HTTPError as e:
-            logger.warning(f"[CS2][5E] 登录确认网络异常: {e}")
-            return LoginResult(success=False, message="登录确认失败，请重试")
+            logger.warning(f"[CS2][5E] 登录确认网络异常: {type(e).__name__}")
+            return LoginResult(success=False, message=NETWORK_ERROR_MESSAGE)
 
-        body = _require_dict(resp.json(), "5E 登录确认")
+        body = _parse_json_body(resp, "登录确认")
+        if body is None:
+            return LoginResult(success=False, message=SERVICE_ERROR_MESSAGE)
         if "success" in body and body["success"] is True:
-            if "data" not in body:
-                raise ValueError("5E 登录确认响应缺少 data 字段")
-            data = _require_dict(body["data"], "5E 登录确认.data")
-            token = _require_str(data, "token", "5E 登录确认.data")
+            data = _as_dict(body["data"]) if "data" in body else None
+            if data is None:
+                logger.warning("[CS2][5E] 登录确认响应缺少 data 字段")
+                return LoginResult(
+                    success=False, message=SERVICE_ERROR_MESSAGE
+                )
+            token = _opt_str(data, "token")
+            if not token:
+                logger.warning("[CS2][5E] 登录确认响应缺少 token 字段")
+                return LoginResult(
+                    success=False, message=SERVICE_ERROR_MESSAGE
+                )
             logger.info(
                 "[CS2][5E] 登录确认成功, token 指纹: "
                 f"{token_fingerprint(token)}"
@@ -276,12 +353,23 @@ class CS25ELogin:
     async def get_user_info(self, token: str) -> MyV2Result:
         """登录后用 token 换取用户信息 (含 domain)。"""
         pool = get_pool()
-        resp = await pool.request(
-            "GET",
-            url=MY_V2_URL,
-            headers={**_5E_APP_HEADER, "token": token},
-        )
-        body = _require_dict(resp.json(), "5E my_v2")
+        try:
+            resp = await pool.request(
+                "GET",
+                url=MY_V2_URL,
+                headers={**_5E_APP_HEADER, "token": token},
+            )
+        except httpx.HTTPError as e:
+            logger.warning(f"[CS2][5E] 用户信息网络异常: {type(e).__name__}")
+            return MyV2Result(
+                success=False, data=MyV2User(domain="", username="")
+            )
+
+        body = _parse_json_body(resp, "my_v2")
+        if body is None:
+            return MyV2Result(
+                success=False, data=MyV2User(domain="", username="")
+            )
 
         success = True
         if "success" in body and isinstance(body["success"], bool):
@@ -311,13 +399,15 @@ class CS25ELogin:
 
     async def login_by_qr(self) -> tuple[QRCodeResult, LoginResult]:
         qr = await self.apply_qr()
+        if not qr.key:
+            return qr, LoginResult(
+                success=False, message=SERVICE_ERROR_MESSAGE
+            )
         poll = await self.wait_for_scan()
         if poll.status == POLL_STATUS_NO_KEY:
             return qr, LoginResult(
                 success=False, message="key 不存在，请先申请二维码"
             )
         if poll.status != POLL_STATUS_SCANNED:
-            return qr, LoginResult(
-                success=False, message="扫码超时，请重新操作"
-            )
+            return qr, LoginResult(success=False, message=poll.message)
         return qr, await self.confirm_login()

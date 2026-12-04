@@ -1,15 +1,17 @@
 import asyncio
 import os
 import time
+from functools import cache
 from io import BytesIO
 from pathlib import Path
 
 import httpx
-from PIL import Image, ImageDraw, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 
 from gsuid_core.data_store import get_res_path
 from gsuid_core.logger import logger
 from gsuid_core.pool import to_thread
+from gsuid_core.server import on_core_shutdown
 from gsuid_core.utils.fonts.fonts import core_font
 from gsuid_core.utils.image.image_tools import (
     draw_pic_with_ring,
@@ -18,8 +20,6 @@ from gsuid_core.utils.image.image_tools import (
 from gsuid_core.utils.image.utils import download_pic_to_image
 
 ICON_PATH = Path(__file__).parent / "texture2d/icon"
-font_head = core_font(20)
-font_main = core_font(20)
 
 _HTTP_TIMEOUT = httpx.Timeout(30.0)
 _LOCK_STALE_SECONDS = 30.0
@@ -27,9 +27,57 @@ _LOCK_POLL_SECONDS = 0.1
 _RETRY_TIMES = 3
 _PLACEHOLDER_SIZE = (200, 600)
 
+# 图片下载并发上限: 同一 CDN 单 IP 并发过高会触发 429/403, 限流后整条指令失败。
+_MAX_IMAGE_CONCURRENCY = 6
+
+# 按事件循环缓存的信号量与客户端, 保证同一进程内所有查询共用一份限流与连接池。
+_image_semaphores: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
+_image_clients: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
+
 
 class ImageDownloadError(RuntimeError):
     """图片下载失败"""
+
+
+@cache
+def _get_font(size: int) -> ImageFont.FreeTypeFont:
+    """带缓存的字体, 框架 core_font 每次调用都会重新读取字体文件。"""
+    return core_font(size)
+
+
+def _image_semaphore() -> asyncio.Semaphore:
+    """取当前事件循环的图片下载信号量, 同一进程共用一份限流。"""
+    loop = asyncio.get_running_loop()
+    semaphore = _image_semaphores.get(loop)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(_MAX_IMAGE_CONCURRENCY)
+        _image_semaphores[loop] = semaphore
+    return semaphore
+
+
+def _image_client() -> httpx.AsyncClient:
+    """取当前事件循环的共享图片客户端, 复用 TLS 连接。"""
+    loop = asyncio.get_running_loop()
+    client = _image_clients.get(loop)
+    if client is None:
+        client = httpx.AsyncClient(
+            timeout=_HTTP_TIMEOUT,
+            limits=httpx.Limits(
+                max_connections=_MAX_IMAGE_CONCURRENCY,
+                max_keepalive_connections=_MAX_IMAGE_CONCURRENCY,
+            ),
+        )
+        _image_clients[loop] = client
+    return client
+
+
+@on_core_shutdown
+async def _close_image_clients() -> None:
+    """退出前关闭共享图片客户端, 避免连接泄漏。"""
+    for client in list(_image_clients.values()):
+        await client.aclose()
+    _image_clients.clear()
+    _image_semaphores.clear()
 
 
 def mask_steam_id(steam_id: str) -> str:
@@ -102,17 +150,18 @@ async def _download_with_headers(img_url: str) -> Image.Image:
             "Safari/537.36"
         ),
     }
-    async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-        resp = await client.get(url=img_url, headers=headers)
-        resp.raise_for_status()
-        return Image.open(BytesIO(resp.content))
+    client = _image_client()
+    resp = await client.get(url=img_url, headers=headers)
+    resp.raise_for_status()
+    return Image.open(BytesIO(resp.content))
 
 
 async def _download_img(img_url: str) -> Image.Image | None:
     """下载图片, 与 save_img 使用相同的 CDN 防盗链策略。"""
-    if "wmpvp.com" in img_url:
-        return await _download_with_headers(img_url)
-    return await download_pic_to_image(img_url)
+    async with _image_semaphore():
+        if "wmpvp.com" in img_url:
+            return await _download_with_headers(img_url)
+        return await download_pic_to_image(img_url)
 
 
 async def _download_to_disk(img_url: str, img_path: Path) -> Image.Image:
@@ -156,6 +205,26 @@ async def save_img(
     return map_img
 
 
+async def save_img_or_placeholder(
+    img_url: str, img_type: str, size: tuple[int, int] | None = None
+) -> Image.Image:
+    """下载图片并缓存, 失败时返回占位图, 避免一张图失败让整张卡片作废。"""
+    try:
+        return await save_img(img_url, img_type, size)
+    except ImageDownloadError as e:
+        logger.warning(f"[CS2] 图片下载失败, 使用占位图: {img_url} ({e})")
+        return Image.new("RGBA", size or (50, 50), (60, 60, 60, 255))
+
+
+async def save_img_or_none(img_url: str, img_type: str) -> Image.Image | None:
+    """下载图片并缓存, 失败时返回 None, 由调用方决定跳过还是画占位。"""
+    try:
+        return await save_img(img_url, img_type)
+    except ImageDownloadError as e:
+        logger.warning(f"[CS2] 图片下载失败, 已跳过: {img_url} ({e})")
+        return None
+
+
 async def batch_download_images(
     url_list: list[tuple[str, str]],
 ) -> dict[str, Image.Image]:
@@ -178,9 +247,9 @@ async def batch_download_images(
             else:
                 return img_url, img
 
-        img_path.parent.mkdir(parents=True, exist_ok=True)
         for attempt in range(1, _RETRY_TIMES + 1):
             try:
+                img_path.parent.mkdir(parents=True, exist_ok=True)
                 img = await _download_img(img_url)
                 if img is None:
                     raise ImageDownloadError(f"图片内容为空: {img_url}")
@@ -192,12 +261,20 @@ async def batch_download_images(
         logger.warning(f"[CS2] 图片下载失败, 使用占位图: {img_url}")
         return img_url, Image.new("RGBA", _PLACEHOLDER_SIZE, (0, 0, 0, 255))
 
-    return {
-        url: img
-        for url, img in await asyncio.gather(
-            *[download_one(url, typ) for url, typ in unique_urls.items()]
-        )
-    }
+    results = await asyncio.gather(
+        *[download_one(url, typ) for url, typ in unique_urls.items()],
+        return_exceptions=True,
+    )
+    output: dict[str, Image.Image] = {}
+    for (url, _img_type), result in zip(
+        unique_urls.items(), results, strict=True
+    ):
+        if isinstance(result, BaseException):
+            logger.warning(f"[CS2] 图片下载异常, 使用占位图: {url} ({result})")
+            output[url] = Image.new("RGBA", _PLACEHOLDER_SIZE, (0, 0, 0, 255))
+        else:
+            output[result[0]] = result[1]
+    return output
 
 
 async def paste_img(
@@ -213,7 +290,7 @@ async def paste_img(
 ) -> None:
     """贴文字"""
     # 字体
-    font = core_font(size)
+    font = _get_font(size)
 
     # 行数
     aa, ab, ba, bb = font.getbbox(msg)
@@ -249,9 +326,8 @@ async def simple_paste_img(
     line_space: float | None = None,
 ) -> None:
     """无白框贴文字"""
-    font = font_main if size == 20 else core_font(size)
-    draw = ImageDraw.Draw(img)
-    draw.text(site, msg, fill=color, font=font)
+    font = _get_font(size)
+    # 只用 draw_text_by_line 画一次, 它本身就能画单行, 避免重复光栅化。
     draw_text_by_line(
         img=img,
         pos=site,

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 from datetime import datetime, timedelta, timezone
@@ -383,16 +384,18 @@ async def send_event_schedule_msg(bot: Bot, ev: Event):
     text = _clean_text(ev.text)
     if text.isdigit():
         match_id = int(text)
-        detail = await pf_api.get_event_match_detail(match_id)
+        # 三个接口互不依赖, 并发拿能省掉两个往返。
+        detail, analysis, share = await asyncio.gather(
+            pf_api.get_event_match_detail(match_id),
+            pf_api.get_player_analysis(match_id),
+            pf_api.get_match_share(match_id),
+        )
         if isinstance(detail, int):
             return await try_send(bot, get_error(detail))
-        analysis = await pf_api.get_player_analysis(match_id)
         if isinstance(analysis, int):
             return await try_send(bot, get_error(analysis))
-        share = await pf_api.get_match_share(match_id)
-        if isinstance(share, int):
-            share = None
-        img = await get_csgo_match_analysis_img(detail, analysis, share)
+        share_data = None if isinstance(share, int) else share
+        img = await get_csgo_match_analysis_img(detail, analysis, share_data)
         return await try_send(bot, img)
 
     team_part = text
@@ -445,8 +448,11 @@ async def send_event_schedule_msg(bot: Bot, ev: Event):
     aliases = await _get_team_alias()
     all_matches: list[EventMatchDTO] = []
     seen_ids: set[int] = set()
-    for day in day_list:
-        resp = await pf_api.get_event_match_list(day)
+    # 近 5 日的赛程互相独立, 并发查能省掉 4 个往返。
+    day_resps = await asyncio.gather(
+        *[pf_api.get_event_match_list(day) for day in day_list]
+    )
+    for resp in day_resps:
         if isinstance(resp, int):
             continue
         dto_list = _match_dto_list(resp)

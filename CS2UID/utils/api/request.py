@@ -1,6 +1,8 @@
 import json as js
+import time
 from copy import deepcopy
 from typing import Any, Literal, TypeAlias, TypeGuard
+from uuid import uuid4
 
 import httpx
 
@@ -57,7 +59,7 @@ from .models import (
 from .models_5e import SearchRequest5, UserHomeDetail5, UserSeason5
 from .perf import get_coalescer, get_pool, token_manager
 from .perf.pool import QueryValue
-from .safe_log import safe_log_response
+from .safe_log import safe_log_payload, safe_log_response
 
 # 网络错误码
 NETWORK_ERROR = -999
@@ -94,26 +96,25 @@ def _error_code(value: object) -> int:
 
 def _parse_json(resp: httpx.Response) -> dict[str, object]:
     """解析响应 JSON,失败时返回 NETWORK_ERROR 包装。"""
-    text = resp.text
     try:
-        payload: object = js.loads(text)
+        payload: object = js.loads(resp.text)
     except ValueError:
-        logger.warning(f"[CS2] 响应非 JSON: {text[:200]}")
-        return {
-            "result": {"error_code": NETWORK_ERROR, "data": text},
-        }
+        logger.warning(
+            f"[CS2] 响应非 JSON: {safe_log_response(resp.text, 200)}"
+        )
+        return {"result": {"error_code": NETWORK_ERROR}}
     if isinstance(payload, dict):
         return {str(key): value for key, value in payload.items()}
-    logger.warning(f"[CS2] 响应 JSON 非对象: {text[:200]}")
-    return {
-        "result": {"error_code": NETWORK_ERROR, "data": text},
-    }
+    logger.warning(
+        f"[CS2] 响应 JSON 非对象: {safe_log_response(resp.text, 200)}"
+    )
+    return {"result": {"error_code": NETWORK_ERROR}}
 
 
 def _format_error(payload: object, label: str) -> int:
     """响应结构与预期不符时记录日志并返回网络错误码。"""
     logger.warning(
-        f"[CS2] {label}响应结构异常: {safe_log_response(str(payload), 200)}"
+        f"[CS2] {label}响应结构异常: {safe_log_payload(payload, 200)}"
     )
     return NETWORK_ERROR
 
@@ -330,6 +331,9 @@ _5E_HEADER: dict[str, str] = {
     "version": "6.2.2",
 }
 
+# 设备指纹按进程随机生成, 不复用抓包得到的他人真机标识。
+_DEVICE_ID: str = f"rGPS{int(time.time())}{uuid4().hex[:10]}"
+
 
 class PerfectWorldApi:
     """完美世界平台 API 客户端。"""
@@ -347,19 +351,31 @@ class PerfectWorldApi:
         data: dict[str, str] | None,
     ) -> dict[str, object] | int:
         pool = get_pool()
-        resp = await pool.request(
-            method,
-            url=url,
-            headers=header,
-            params=params,
-            json=json,
-            data=data,
-        )
-        logger.debug(
-            f"[CS2][PF] {method} {url} -> {resp.status_code} {safe_log_response(resp.text)}"
-        )
+        try:
+            resp = await pool.request(
+                method,
+                url=url,
+                headers=header,
+                params=params,
+                json=json,
+                data=data,
+            )
+        except httpx.HTTPError as e:
+            logger.warning(f"[CS2][PF] {method} {url} 请求失败: {e!r}")
+            return NETWORK_ERROR
 
         raw = _parse_json(resp)
+        if resp.status_code >= 400:
+            logger.warning(
+                f"[CS2][PF] {method} {url} HTTP {resp.status_code} "
+                f"{safe_log_payload(raw, 200)}"
+            )
+            return NETWORK_ERROR
+        logger.debug(
+            f"[CS2][PF] {method} {url} -> {resp.status_code} "
+            f"{safe_log_payload(raw, 200)}"
+        )
+
         result = raw.get("result")
         if not isinstance(result, dict):
             return raw
@@ -396,9 +412,14 @@ class PerfectWorldApi:
 
         if method == "GET":
             coalescer = get_coalescer()
-            return await coalescer.request(
+            merged = await coalescer.request(
                 _do, method, url, params or {}, merged_header.get("token")
             )
+            if isinstance(merged, dict):
+                return merged
+            if isinstance(merged, int):
+                return merged
+            return _format_error(merged, "PF")
         return await _do()
 
     async def get_season_soyce(self, uid: str) -> UserSeasonScore | int:
@@ -985,7 +1006,7 @@ class PerfectWorldApi:
         )
         header["sec-ch-ua-mobile"] = "?1"
         header["X-Requested-With"] = "XMLHttpRequest"
-        header["device"] = "rGPSv1782353861kXAkUgT3R0c"
+        header["device"] = _DEVICE_ID
         header["User-Agent"] = (
             "Mozilla/5.0 (Linux; Android 16; V2329A Build/BP2A.250605.031.A3; wv) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
@@ -1041,19 +1062,31 @@ class FiveEApi:
             method = "POST"
 
         pool = get_pool()
-        resp = await pool.request(
-            method,
-            url=url,
-            headers=merged_header,
-            params=params,
-            json=json,
-            data=data,
-        )
-        logger.debug(
-            f"[CS2][5E] {method} {url} -> {resp.status_code} {safe_log_response(resp.text)}"
-        )
+        try:
+            resp = await pool.request(
+                method,
+                url=url,
+                headers=merged_header,
+                params=params,
+                json=json,
+                data=data,
+            )
+        except httpx.HTTPError as e:
+            logger.warning(f"[CS2][5E] {method} {url} 请求失败: {e!r}")
+            return NETWORK_ERROR
 
         raw = _parse_json(resp)
+        if resp.status_code >= 400:
+            logger.warning(
+                f"[CS2][5E] {method} {url} HTTP {resp.status_code} "
+                f"{safe_log_payload(raw, 200)}"
+            )
+            return NETWORK_ERROR
+        logger.debug(
+            f"[CS2][5E] {method} {url} -> {resp.status_code} "
+            f"{safe_log_payload(raw, 200)}"
+        )
+
         if raw.get("success") is not True or raw.get("errcode") != 0:
             return _error_code(raw.get("errcode", NETWORK_ERROR))
         return raw

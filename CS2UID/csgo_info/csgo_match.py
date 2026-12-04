@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 
 from PIL import Image
@@ -7,13 +8,18 @@ from gsuid_core.logger import logger
 from gsuid_core.pool import to_thread
 from gsuid_core.utils.image.convert import convert_img
 from gsuid_core.utils.image.image_tools import draw_pic_with_ring
-from gsuid_core.utils.image.utils import download_pic_to_image
 
 from ..utils.api.models import Match
 from ..utils.cache import save_json_cached
 from ..utils.csgo_api import pf_api
 from ..utils.error_reply import get_error
-from .utils import add_detail, load_background, mask_steam_id, paste_img
+from .utils import (
+    add_detail,
+    load_background,
+    mask_steam_id,
+    paste_img,
+    save_img_or_placeholder,
+)
 
 TEXTURE = Path(__file__).parent / "texture2d"
 
@@ -84,7 +90,8 @@ async def create_one_match_img(detail: Match) -> Image.Image:
         color = (255, 0, 0, 128)
 
     img = Image.new("RGBA", (800, 80), color=color)
-    logo = await download_pic_to_image(detail["mapLogo"])
+    # 走 save_img 才有防盗链 Referer 与磁盘缓存, 否则 CDN 会返回 403。
+    logo = await save_img_or_placeholder(detail["mapLogo"], "map")
     round_logo = await to_thread(draw_pic_with_ring)(logo, 50)
     img.paste(round_logo, (10, 10), round_logo)
 
@@ -128,7 +135,7 @@ async def draw_csgo_match_img(
     # 头像
     if img.mode == "RGB":
         img = img.convert("RGBA")
-    head = await download_pic_to_image(avatar)
+    head = await save_img_or_placeholder(avatar, "avatar")
     round_head = await to_thread(draw_pic_with_ring)(head, 200)
     img.paste(round_head, (350, 50), round_head)
 
@@ -137,10 +144,11 @@ async def draw_csgo_match_img(
 
     await paste_img(img, match_type, 28, (50, 300))
 
-    for i in range(12):
-        if i >= len(detail):
-            break
-        one_img = await create_one_match_img(detail[i])
+    # 12 张对局卡并行渲染, 串行会白等 12 个网络往返。
+    cards = await asyncio.gather(
+        *[create_one_match_img(item) for item in detail[:12]]
+    )
+    for i, one_img in enumerate(cards):
         img.paste(one_img, (50, 400 + 120 * i), one_img)
 
     return await convert_img(await add_detail(img))

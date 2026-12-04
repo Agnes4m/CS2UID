@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict, TypeGuard
@@ -22,6 +23,9 @@ from .utils import (
 )
 
 _PLACEHOLDER_SIZE = (200, 600)
+
+# 库存图每行 3 个、最多画 24 件, 超出部分不下载也不渲染。
+_MAX_RENDER_ITEMS = 24
 
 quality_mapping: dict[str, tuple[str, str | None]] = {
     "高级": ("blue", None),
@@ -219,8 +223,10 @@ def process_tags(tags: list[TagDecoration]) -> TagInfo:
 
 
 async def get_csgo_goods_img(uid: str) -> str | bytes:
-    detail = await pf_api.get_steamgoods(uid)
-    base = await pf_api.get_csgohomedetail(uid)
+    detail, base = await asyncio.gather(
+        pf_api.get_steamgoods(uid),
+        pf_api.get_csgohomedetail(uid),
+    )
 
     if isinstance(detail, int):
         return get_error(detail)
@@ -248,7 +254,7 @@ async def draw_csgo_goods_img(
     avatar = base["avatar"]
 
     url_list: list[tuple[str, str]] = [(avatar, "avatar")]
-    for one_get in items:
+    for one_get in items[:_MAX_RENDER_ITEMS]:
         pic = one_get["picUrl"]
         if pic:
             url_list.append((pic, "good"))
@@ -278,7 +284,7 @@ def _render_goods_img(
     total_price = detail["totalPrice"]
     name = base["nickName"]
     uid = mask_steam_id(base["steamId"])
-    max_items = min(len(items), 24)
+    max_items = min(len(items), _MAX_RENDER_ITEMS)
     rows = (max_items + 2) // 3
     grid_y = 560
     footer_h = 60
@@ -398,11 +404,12 @@ def _render_goods_img(
 
 async def get_csgo_goods_5e_img(domain: str) -> str | bytes:
     """获取5E平台库存信息并绘制图片。"""
-    detail = await api_5e.get_user_detail(domain)
+    detail, inventory = await asyncio.gather(
+        api_5e.get_user_detail(domain),
+        api_5e.get_inventory(domain, limit=30),
+    )
     if isinstance(detail, int):
         return get_error(detail)
-
-    inventory = await api_5e.get_inventory(domain, limit=30)
     if isinstance(inventory, int):
         return get_error(inventory)
 
@@ -429,7 +436,7 @@ async def draw_csgo_goods_5e_img(
     url_list: list[tuple[str, str]] = []
     if avatar:
         url_list.append((avatar, "avatar"))
-    for item in items:
+    for item in items[:_MAX_RENDER_ITEMS]:
         pic = _item_pic(item)
         if pic:
             url_list.append((pic, "good"))
@@ -456,7 +463,7 @@ def _render_goods_5e_img(
     round_head: Image.Image,
 ) -> Image.Image:
     """绘制5E库存主体(同步重活, 必须经 to_thread 调用)"""
-    max_items = min(len(items), 24)
+    max_items = min(len(items), _MAX_RENDER_ITEMS)
     rows = (max_items + 2) // 3
     grid_y = 560
     footer_h = 60

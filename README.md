@@ -76,6 +76,7 @@ uv run core
 赛程提醒:
 - `cs订阅赛程 <比赛ID>` — 订阅比赛开始前10分钟的私聊提醒（比赛ID见赛程列表）
 - `cs取消订阅赛程 <比赛ID>` — 取消订阅
+- 推送失败（机器人离线等）不会丢订阅，会每 5 分钟重试，最多 3 次
 
 <details><summary>查询对局记录信息 - 命令: cs对局记录</summary><p>
 <a href="https://github.com/Agnes4m/CS2UID/blob/main/img/test4.jpg"><img src="./img/test4.png" width="360" height="800" alt="CS2lUID_对局信息"></a>
@@ -97,7 +98,7 @@ uv run core
 
 + 添加TK/uid（私聊） - 命令: cs添加tk|cs添加uid
 
-+ 下载拓展资源 - 命令: cs下载全部资源
++ 下载拓展资源 - 命令: cs下载全部资源（下载完成后会重建索引，`cs道具` 无需重启即可使用）
 
 ## 丨使用方式
 

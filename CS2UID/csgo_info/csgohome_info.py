@@ -1,3 +1,4 @@
+import asyncio
 import math
 from pathlib import Path
 
@@ -19,8 +20,10 @@ _PLACEHOLDER_SIZE = (200, 600)
 
 
 async def get_csgohome_info_img(uid: str, friend: bool = False) -> str | bytes:
-    data = await pf_api.get_csgohomedetail(uid)
-    fall = await pf_api.get_fall(uid)
+    data, fall = await asyncio.gather(
+        pf_api.get_csgohomedetail(uid),
+        pf_api.get_fall(uid),
+    )
     if isinstance(data, int):
         return get_error(data)
     if isinstance(fall, int):

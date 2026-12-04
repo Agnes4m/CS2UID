@@ -1,3 +1,4 @@
+import asyncio
 import json
 from typing import NamedTuple
 
@@ -11,11 +12,14 @@ from gsuid_core.server import on_core_start
 from gsuid_core.sv import SV
 from gsuid_core.utils.image.convert import convert_img, text2pic
 
-from ..csgo_download.utils import check_use
+from ..csgo_download.utils import build_download_targets, check_use
 from .message import find_map_key, map_dict
 from .utils import black_match, config_item_path, res_img_path
 
 root_path = res_img_path / "res"
+
+# 下载互斥: 连点两次指令会并发下载同一批资源
+_download_lock = asyncio.Lock()
 
 
 class CSGOItem(NamedTuple):
@@ -28,20 +32,39 @@ class CSGOItem(NamedTuple):
     """烟/火/闪"""
 
 
+class ResourceState(NamedTuple):
+    """资源目录与道具索引的当前状态。"""
+
+    res_missing: bool
+    """res 目录不存在 = 还没下载过资源"""
+    item_index: dict[str, dict[str, list[str]]]
+    """道具索引, 空表示当前没有可用条目"""
+
+
+class DownloadState(NamedTuple):
+    """下载结果的落地统计。"""
+
+    files: int
+    """已落盘的资源文件数"""
+    filled_sections: int
+    """有文件的资源段数"""
+    total_sections: int
+    """资源段总数"""
+
+
 def _build_item_index() -> dict[str, dict[str, list[str]]]:
     """扫描资源目录, 生成 地图 -> 点位 -> 道具前缀 的索引。"""
     index: dict[str, dict[str, list[str]]] = {}
-    root_path.mkdir(parents=True, exist_ok=True)
+    # 不建 res 目录: 目录不存在 = 还没下载过, 要和"下载了但没有条目"区分开
+    if not root_path.is_dir():
+        return index
     for first_dir in root_path.iterdir():
         if not first_dir.is_dir():
             continue
 
-        index[first_dir.name] = {}
-
+        map_index: dict[str, list[str]] = {}
         for second_dir in first_dir.iterdir():
             if not second_dir.is_dir():
-                continue
-            if not any(second_dir.glob("*")):
                 continue
             index_set: set[str] = set()
 
@@ -52,7 +75,11 @@ def _build_item_index() -> dict[str, dict[str, list[str]]]:
                         if "_" in file.name
                         else file.name
                     )
-            index[first_dir.name][second_dir.name] = sorted(index_set)
+            if not index_set:
+                continue
+            map_index[second_dir.name] = sorted(index_set)
+        if map_index:
+            index[first_dir.name] = map_index
     return index
 
 
@@ -61,27 +88,110 @@ def _write_item_index(index: dict[str, dict[str, list[str]]]) -> None:
         json.dump(index, f, ensure_ascii=False, indent=4)
 
 
+def _parse_index(raw: object) -> dict[str, dict[str, list[str]]]:
+    """校验索引结构, 只接受 地图 -> 点位 -> 道具列表。"""
+    if not isinstance(raw, dict):
+        return {}
+    index: dict[str, dict[str, list[str]]] = {}
+    for map_name, sections in raw.items():
+        if not isinstance(map_name, str) or not isinstance(sections, dict):
+            continue
+        map_index: dict[str, list[str]] = {}
+        for section, items in sections.items():
+            if not isinstance(section, str) or not isinstance(items, list):
+                continue
+            names = [item for item in items if isinstance(item, str)]
+            if names:
+                map_index[section] = names
+        if map_index:
+            index[map_name] = map_index
+    return index
+
+
 def _read_item_index() -> dict[str, dict[str, list[str]]]:
-    with config_item_path.open("r", encoding="utf-8") as f:
-        data: dict[str, dict[str, list[str]]] = json.load(f)
-    return data
+    """读取索引文件, 缺失或损坏时按空索引处理。"""
+    if not config_item_path.exists():
+        return {}
+    try:
+        with config_item_path.open("r", encoding="utf-8") as f:
+            raw: object = json.load(f)
+    except json.JSONDecodeError:
+        logger.warning("[CS2][道具] 道具索引文件损坏, 已按空索引处理")
+        return {}
+    return _parse_index(raw)
+
+
+def _resource_state() -> ResourceState:
+    """读取资源目录与索引状态 (同步 IO, 需放线程池)。"""
+    return ResourceState(
+        res_missing=not root_path.is_dir(),
+        item_index=_read_item_index(),
+    )
+
+
+async def _rebuild_index() -> dict[str, dict[str, list[str]]]:
+    """重建道具索引并落盘, 返回新索引。"""
+    index = await to_thread(_build_item_index)()
+    await to_thread(_write_item_index)(index)
+    return index
 
 
 @on_core_start
 async def build_directory_index() -> None:
     """初始化道具索引"""
-    index = await to_thread(_build_item_index)()
-    await to_thread(_write_item_index)(index)
+    await _rebuild_index()
     logger.success("已生成道具索引")
 
 
 csgo_download = SV("cs资源下载")
 
 
+def _download_state() -> DownloadState:
+    """统计下载落地情况, 框架的 download_all_file 不回传成功与否。"""
+    targets = build_download_targets()
+    files = 0
+    filled = 0
+    for path in targets.values():
+        if not path.is_dir():
+            continue
+        count = sum(1 for child in path.iterdir() if child.is_file())
+        if count:
+            filled += 1
+            files += count
+    return DownloadState(
+        files=files,
+        filled_sections=filled,
+        total_sections=len(targets),
+    )
+
+
 @csgo_download.on_command(("资源下载", "下载全部资源"), block=True)
 async def csgo_download_all(bot: Bot, ev: Event) -> None:
-    await bot.send("正在开始下载~可能需要较久的时间!")
-    await bot.send(await check_use())
+    """下载教学资源, 成功后重建索引让新下载的道具立刻可查。"""
+    if _download_lock.locked():
+        await bot.send("资源正在下载中，请稍候")
+        return
+
+    async with _download_lock:
+        await bot.send("正在开始下载~可能需要较久的时间!")
+        await check_use()
+        state = await to_thread(_download_state)()
+        if state.files == 0:
+            logger.warning("[CS2][资源] 下载校验失败, 本地没有任何资源文件")
+            await bot.send("下载失败，请检查网络后重新执行【cs下载全部资源】")
+            return
+        # 必须重建索引, 否则新下载的道具要等 core 重启才能查
+        await build_directory_index()
+        if state.filled_sections < state.total_sections:
+            logger.warning(
+                f"[CS2][资源] 资源下载不完整: "
+                f"{state.filled_sections}/{state.total_sections} 个资源段有文件"
+            )
+            await bot.send(
+                "下载完成，但部分资源缺失，可再执行一次【cs下载全部资源】补全"
+            )
+            return
+        await bot.send("cs全部资源下载完成!")
 
 
 csgo_item = SV("cs道具教学")
@@ -100,8 +210,20 @@ async def csgo_item_all(bot: Bot, ev: Event) -> None:
     # 例如
     # 沙2 匪口 b门 烟
     # 沙2 A大 警家 烟
-    if not config_item_path.exists():
-        await bot.send("没有资源捏，请使用【cs下载全部资源】指令")
+    state = await to_thread(_resource_state)()
+    if state.res_missing:
+        await bot.send("还没有下载过教学资源，请先执行【cs下载全部资源】")
+        return
+    index = state.item_index
+    if not index:
+        # 索引空但资源可能已落盘: 多半是下载后没重建, 这里补一次
+        index = await to_thread(_build_item_index)()
+        if index:
+            await to_thread(_write_item_index)(index)
+    if not index:
+        await bot.send(
+            "教学资源是空的（可能下载没成功），请先执行【cs下载全部资源】重新下载"
+        )
         return
     tag_list = texts.split()
 
@@ -116,7 +238,7 @@ async def csgo_item_all(bot: Bot, ev: Event) -> None:
         await bot.send(await text2pic(msg), at_sender=True)
         return
 
-    data = await to_thread(_read_item_index)()
+    data = index
 
     if len(tag_list) == 1:
         map_name = await find_map_key(tag_list[0])

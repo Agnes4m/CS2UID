@@ -33,7 +33,7 @@ from ..utils.csgo_font import (
     csgo_font_36,
 )
 from .csgo_path import TEXTURE
-from .utils import _download_img
+from .utils import save_img_or_none
 
 WIDTH = 900
 MARGIN = 30
@@ -154,8 +154,9 @@ async def _download_logos(urls: list[str]) -> dict[str, Image.Image]:
     unique = list(set(urls))
     if not unique:
         return {}
+    # 走 save_img 才有磁盘缓存, 同一批队伍 logo 不必每次重下。
     results = await asyncio.gather(
-        *[_download_img(url) for url in unique],
+        *[save_img_or_none(url, "logo") for url in unique],
         return_exceptions=True,
     )
     downloaded: dict[str, Image.Image] = {}

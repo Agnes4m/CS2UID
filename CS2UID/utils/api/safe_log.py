@@ -2,36 +2,43 @@
 
 import hashlib
 import json as _json
-import re
 
-_SENSITIVE_KEYS = (
-    "token",
-    "cookie",
-    "authorization",
-    "auth",
-    "password",
-    "passwd",
-    "secret",
-    "session",
-    "sessionid",
-    "phpsessid",
-    "csrf",
-    "jwt",
-    "sk",
-    "tk",
+# 精确匹配这些字段名时脱敏, 不做子串匹配, 避免误伤 task/ask/skeleton 等正常字段。
+_SENSITIVE_KEYS = frozenset(
+    {
+        "token",
+        "accesstoken",
+        "access_token",
+        "refreshtoken",
+        "refresh_token",
+        "cookie",
+        "authorization",
+        "auth",
+        "password",
+        "passwd",
+        "secret",
+        "session",
+        "sessionid",
+        "phpsessid",
+        "csrf",
+        "jwt",
+        "sk",
+        "tk",
+        "stoken",
+        "pwasteamid",
+    }
 )
 
-# 非 JSON 响应体里的 key=value 形式凭据
-_SECRET_PATTERN = re.compile(
-    r"(?i)(token|cookie|authorization|secret|session|password|passwd|csrf|jwt)"
-    r"\s*[=:]\s*[\"']?[\w\-.]+"
-)
+# 这些后缀同样视为凭据字段, 例如 userToken / accessSecret。
+_SENSITIVE_SUFFIXES = ("token", "secret", "password")
 
 
 def _is_sensitive_key(key: str) -> bool:
     """判断字段名是否敏感（大小写不敏感）。"""
     lowered = key.lower()
-    return any(sensitive in lowered for sensitive in _SENSITIVE_KEYS)
+    if lowered in _SENSITIVE_KEYS:
+        return True
+    return lowered.endswith(_SENSITIVE_SUFFIXES)
 
 
 def _redact(value: object) -> object:
@@ -51,11 +58,15 @@ def _redact(value: object) -> object:
 
 
 def _redact_plain_text(text: str) -> str:
-    """纯文本响应体：含敏感关键字时只回显长度，否则抹掉凭据片段。"""
-    lowered = text.lower()
-    if any(sensitive in lowered for sensitive in _SENSITIVE_KEYS):
-        return f"<non-json response: {len(text)} chars>"
-    return _SECRET_PATTERN.sub("***REDACTED***", text)
+    """纯文本响应体不回显原文, 只报告长度, 避免泄露 HTML 错误页里的凭据。"""
+    return f"<non-json response: {len(text)} chars>"
+
+
+def _truncate(text: str, max_len: int) -> str:
+    """按长度截断, 超出部分标注已截断。"""
+    if len(text) > max_len:
+        return text[:max_len] + "...(truncated)"
+    return text
 
 
 def safe_log_response(resp_text: str, max_len: int = 500) -> str:
@@ -66,13 +77,17 @@ def safe_log_response(resp_text: str, max_len: int = 500) -> str:
         text = _redact_plain_text(resp_text)
     else:
         if isinstance(data, (dict, list)):
-            text = _json.dumps(_redact(data), ensure_ascii=False, default=str)
-        else:
-            text = _redact_plain_text(resp_text)
+            text = safe_log_payload(data, max_len)
+            return text
+        text = _redact_plain_text(resp_text)
 
-    if len(text) > max_len:
-        text = text[:max_len] + "...(truncated)"
-    return text
+    return _truncate(text, max_len)
+
+
+def safe_log_payload(payload: object, max_len: int = 500) -> str:
+    """对已解析的对象脱敏, 避免为了打日志再解析一次响应体。"""
+    text = _json.dumps(_redact(payload), ensure_ascii=False, default=str)
+    return _truncate(text, max_len)
 
 
 def token_fingerprint(token: str) -> str:

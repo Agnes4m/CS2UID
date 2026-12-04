@@ -6,7 +6,7 @@
 
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Literal, TypedDict
+from typing import TypedDict
 
 from gsuid_core.aps import scheduler
 from gsuid_core.logger import logger
@@ -20,6 +20,11 @@ _SUBSCRIBE_TYPE = "single"
 _TZ_CN = timezone(timedelta(hours=8))
 _JOB_PREFIX = "cs_remind_"
 
+# 推送失败时的重试上限与间隔, 避免 bot 离线时提醒被永久丢弃。
+_MAX_PUSH_RETRY = 3
+_RETRY_INTERVAL = timedelta(minutes=5)
+_push_retry: dict[str, int] = {}
+
 
 class ReminderPayload(TypedDict):
     """订阅行 extra_data 里保存的提醒元信息。"""
@@ -31,8 +36,9 @@ class ReminderPayload(TypedDict):
     user_type: str
 
 
-def _job_id(match_id: int, user_id: str) -> str:
-    return f"{_JOB_PREFIX}{match_id}_{user_id}"
+def _job_id(match_id: int, user_id: str, bot_id: str) -> str:
+    """job id 必须带 bot_id, 否则同一用户在不同 bot 上的提醒会互相顶掉。"""
+    return f"{_JOB_PREFIX}{match_id}_{bot_id}_{user_id}"
 
 
 def _notify_at(match_time: int) -> datetime:
@@ -46,30 +52,13 @@ def _notice_text(team1: str, team2: str, match_id: int) -> str:
     return f"⏰ 比赛即将开始！\n{team1} vs {team2}\n比赛ID: {match_id}"
 
 
-def _user_type(
-    value: str,
-) -> Literal["group", "direct", "channel", "sub_channel"]:
-    """把订阅行里的 user_type 收窄成 Event 需要的字面量。"""
-    if value == "group":
-        return "group"
-    if value == "channel":
-        return "channel"
-    if value == "sub_channel":
-        return "sub_channel"
-    return "direct"
+async def _drop_row(row: Subscribe) -> int:
+    """只删这一行订阅。
 
-
-def _row_event(row: Subscribe) -> Event:
-    """用订阅行还原一个 Event，供删除订阅使用。"""
-    return Event(
-        bot_id=row.bot_id,
-        user_id=row.user_id,
-        bot_self_id=row.bot_self_id,
-        user_type=_user_type(row.user_type),
-        group_id=row.group_id,
-        msg_id=row.msg_id or "",
-        WS_BOT_ID=row.WS_BOT_ID,
-    )
+    框架 delete_subscribe(single) 只按 user_id+task_name+uid 过滤, 不带 bot_id,
+    直接用会把别的 bot 上的同名订阅一起删掉。
+    """
+    return await Subscribe.delete_row(id=row.id)
 
 
 def _parse_payload(raw: str) -> ReminderPayload | None:
@@ -114,7 +103,7 @@ def _schedule_job(
         func=_send_reminder,
         trigger="date",
         run_date=notify_at,
-        id=_job_id(match_id, user_id),
+        id=_job_id(match_id, user_id, bot_id),
         name=f"CS2比赛{match_id}提醒",
         replace_existing=True,
         args=[match_id, user_id, bot_id, user_type],
@@ -182,10 +171,11 @@ async def remove_reminder(ev: Event, match_id: int) -> str:
     if not rows:
         return "未找到该比赛的提醒"
 
-    await gs_subscribe.delete_subscribe(
-        _SUBSCRIBE_TYPE, TASK_NAME, ev, uid=str(match_id)
-    )
-    jid = _job_id(match_id, ev.user_id)
+    # 逐行删, 避免连带删掉别的 bot 上的同名订阅
+    for row in rows:
+        await _drop_row(row)
+    jid = _job_id(match_id, ev.user_id, ev.bot_id)
+    _push_retry.pop(jid, None)
     if scheduler.get_job(jid) is not None:
         scheduler.remove_job(jid)
     return "已取消该比赛的提醒"
@@ -197,7 +187,7 @@ async def _send_reminder(
     bot_id: str,
     user_type: str,
 ) -> None:
-    """APScheduler job 回调：把提醒推给订阅者后清理订阅。"""
+    """APScheduler job 回调：推送成功才清理订阅，失败保留并重试。"""
     rows = await gs_subscribe.get_subscribe(
         TASK_NAME,
         user_id=user_id,
@@ -205,20 +195,43 @@ async def _send_reminder(
         user_type=user_type,
         uid=str(match_id),
     )
+    if not rows:
+        return
+
+    jid = _job_id(match_id, user_id, bot_id)
     for row in rows:
         try:
             code = await row.send(row.extra_message, force_direct=True)
-        except Exception:
-            logger.exception(f"[CS2][提醒] 推送失败 match={match_id}")
-        else:
-            if code == 0:
-                logger.info(f"[CS2][提醒] 已推送比赛开始提醒 match={match_id}")
-            else:
-                logger.warning(
-                    f"[CS2][提醒] 推送未送达 match={match_id} code={code}"
-                )
-        await gs_subscribe.delete_subscribe(
-            _SUBSCRIBE_TYPE, TASK_NAME, _row_event(row), uid=str(match_id)
+        except (KeyError, ValueError) as e:
+            # bot 在解析与发送之间掉线: 保留订阅, 下次再推
+            logger.warning(f"[CS2][提醒] 推送异常 match={match_id} err={e}")
+            code = -1
+        if code == 0:
+            logger.info(f"[CS2][提醒] 已推送比赛开始提醒 match={match_id}")
+            _push_retry.pop(jid, None)
+            await _drop_row(row)
+            continue
+
+        retry = _push_retry.get(jid, 0) + 1
+        if retry > _MAX_PUSH_RETRY:
+            logger.error(
+                f"[CS2][提醒] 推送连续失败 {retry - 1} 次, 放弃该提醒 "
+                f"match={match_id}"
+            )
+            _push_retry.pop(jid, None)
+            await _drop_row(row)
+            continue
+        _push_retry[jid] = retry
+        logger.warning(
+            f"[CS2][提醒] 推送未送达, 将在 {_RETRY_INTERVAL} 后重试 "
+            f"match={match_id} code={code}"
+        )
+        _schedule_job(
+            match_id,
+            user_id,
+            bot_id,
+            user_type,
+            datetime.now(_TZ_CN) + _RETRY_INTERVAL,
         )
 
 
@@ -235,15 +248,16 @@ async def reschedule_pending() -> None:
         payload = _parse_payload(row.extra_data or "")
         if payload is None:
             continue
+        match_dt = datetime.fromtimestamp(
+            payload["match_time"] / 1000, tz=_TZ_CN
+        )
+        if match_dt <= now:
+            await _drop_row(row)
+            continue
         notify_at = _notify_at(payload["match_time"])
         if notify_at <= now:
-            await gs_subscribe.delete_subscribe(
-                _SUBSCRIBE_TYPE,
-                TASK_NAME,
-                _row_event(row),
-                uid=str(payload["match_id"]),
-            )
-            continue
+            # 上次推送失败(重启前)但比赛还没开始, 补一次推送。
+            notify_at = now + _RETRY_INTERVAL
         _schedule_job(
             payload["match_id"],
             row.user_id,

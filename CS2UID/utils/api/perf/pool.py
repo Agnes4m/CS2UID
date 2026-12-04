@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Mapping
+from importlib.util import find_spec
 from typing import Literal
 
 import httpx
@@ -11,6 +12,10 @@ from gsuid_core.logger import logger
 from gsuid_core.server import on_core_shutdown
 
 QueryValue = str | int | float | bool
+
+# httpx 只有装了 h2 才支持 HTTP/2, 缺包会在建客户端时抛 ImportError。
+# Core 只声明裸 httpx, 所以这里按 h2 是否可用决定是否启用 HTTP/2。
+_HTTP2_AVAILABLE = find_spec("h2") is not None
 
 
 class ConnectionPool:
@@ -45,9 +50,12 @@ class ConnectionPool:
             self._client = AsyncClient(
                 limits=self._limits,
                 timeout=self._timeout,
-                http2=True,  # 启用 HTTP/2 提升性能
+                http2=_HTTP2_AVAILABLE,
             )
-            logger.debug("[CS2][ConnectionPool] AsyncClient已创建")
+            logger.debug(
+                f"[CS2][ConnectionPool] AsyncClient已创建 "
+                f"(http2={_HTTP2_AVAILABLE})"
+            )
         return self._client
 
     async def request(
