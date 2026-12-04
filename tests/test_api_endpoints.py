@@ -2,47 +2,48 @@
 
 from CS2UID.utils.api import api
 
+_ALL_ENDPOINTS = (
+    api.UserInfoAPI,
+    api.UserSeasonScoreAPI,
+    api.DailyStatsAPI,
+    api.UserDetailAPI,
+    api.UserHomematchApi,
+    api.UserHomeApi,
+    api.UserSearchApi,
+    api.MatchShareAPI,
+    api.MatchDetailAPI,
+    api.UserSteamPreview,
+    api.CsgoFall,
+    api.MatchTitelAPI,
+    api.MatchAdvanceAPI,
+    api.EventMatchListAPI,
+    api.EventCardDetailAPI,
+    api.EventVrsInvitesAPI,
+    api.EventListAPI,
+    api.EventMatchDetailAPI,
+    api.EventPlayerAnalysisAPI,
+    api.SearchAPI,
+    api.HomeDetailAPI,
+    api.HomePageAPI,
+    api.HomeSeason,
+    api.MyV2API,
+    api.InventoryAPI,
+    api.PlayerAdvancedAPI,
+)
+
 
 def test_required_endpoints_defined():
-    for name in (
-        "UserInfoAPI",
-        "UserSeasonScoreAPI",
-        "UserDetailAPI",
-        "UserHomematchApi",
-        "UserHomeApi",
-        "UserSearchApi",
-        "MatchDetailAPI",
-        "UserSteamPreview",
-        "CsgoFall",
-        "MatchTitelAPI",
-        "MatchAdvanceAPI",
-        "SearchAPI",
-        "HomeDetailAPI",
-        "HomePageAPI",
-        "HomeSeason",
-        "MyV2API",
-        "InventoryAPI",
-        "PlayerAdvancedAPI",
-    ):
-        assert hasattr(api, name), f"missing endpoint: {name}"
+    """直接引用即证明端点存在。"""
+    assert all(url for url in _ALL_ENDPOINTS)
 
 
 def test_endpoints_use_https():
-    for name in (
-        "UserInfoAPI",
-        "UserDetailAPI",
-        "MatchDetailAPI",
-        "SearchAPI",
-        "HomeDetailAPI",
-    ):
-        url = getattr(api, name)
-        assert url.startswith("https://"), f"{name} must be https: {url}"
+    assert all(url.startswith("https://") for url in _ALL_ENDPOINTS)
 
 
 def test_pf_and_5e_hosts_separated():
     """完美域(wmpvp/pwesports)和 5E 域(5eplay)不能混淆。"""
-    pf_endpoints = [api.UserInfoAPI, api.UserDetailAPI]
-    for url in pf_endpoints:
+    for url in (api.UserInfoAPI, api.UserDetailAPI):
         assert "wmpvp" in url or "pwesports" in url, f"PF 端点错了: {url}"
 
     for url in (

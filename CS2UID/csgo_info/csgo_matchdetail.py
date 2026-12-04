@@ -3,14 +3,16 @@ from pathlib import Path
 from PIL import Image
 
 from gsuid_core.logger import logger
+from gsuid_core.pool import to_thread
 from gsuid_core.utils.image.convert import convert_img
 
 from ..utils.api.models import MatchTotal
 from ..utils.csgo_api import pf_api
 from ..utils.error_reply import get_error
 from .utils import (
+    ImageDownloadError,
     add_detail,
-    load_groudback,
+    load_background,
     paste_img,
     save_img,
     simple_paste_img,
@@ -19,31 +21,37 @@ from .utils import (
 TEXTURE = Path(__file__).parent / "texture2d"
 
 
+def _open_resized(path: Path, size: tuple[int, int]) -> Image.Image:
+    """打开贴图并缩放(同步重活, 必须经 to_thread 调用)"""
+    with Image.open(path) as img:
+        img.load()
+        return img.convert("RGBA").resize(size)
+
+
 async def get_csgo_match_detail_img(match_id: str) -> str | bytes:
     detail = await pf_api.get_match_detail(match_id)
-    logger.debug(detail)
     if isinstance(detail, int):
         return get_error(detail)
-    if isinstance(detail, str):
-        return detail
+    logger.debug(f"[CS2] 对局详情 match_id={match_id} 加载完成")
 
-    return await draw_csgo_match_img(
-        detail,
-    )
+    try:
+        return await draw_csgo_match_img(detail)
+    except ImageDownloadError as e:
+        logger.warning(f"[CS2] 对局详情贴图下载失败: {e}")
+        return "图片下载失败，请稍后再试"
 
 
 async def draw_csgo_match_img(detail: MatchTotal) -> bytes | str:
     """做图"""
+    if not detail:
+        return "数据已过期，请重新查询"
     base = detail["base"]
     players = detail["players"]
-    if not detail:
-        return "token已过期"
-    img_bg = await load_groudback(Path(TEXTURE / "bg" / "5.jpg"))
+    img_bg = await load_background(Path(TEXTURE / "bg" / "5.jpg"))
 
     # 总分数部分
     # 750*480
     map_img = await save_img(base["mapUrl"], "map")
-    # map_img = await load_groudback(map_img, 0.9)
     if base["winTeam"] == 1:
         team1 = "green"
         team2 = "grey"
@@ -110,11 +118,13 @@ async def draw_csgo_match_img(detail: MatchTotal) -> bytes | str:
             map_img, "天梯普通对局", (560, 300), size=30, color="blue"
         )
     img_bg.paste(map_img, (75, -100), mask=map_img)
-    print(players[0])
 
     for index, player in enumerate(players):
-        play_bg = Image.open(TEXTURE / "icon" / "main1.png").resize((700, 100))
-        head = (await save_img(player["avatar"], "avatar")).resize((50, 50))
+        play_bg = await to_thread(_open_resized)(
+            TEXTURE / "icon" / "main1.png", (700, 100)
+        )
+        avatar_img = await save_img(player["avatar"], "avatar")
+        head = await to_thread(avatar_img.resize)((50, 50))
         play_bg.paste(head, (25, 25), mask=head)
         await simple_paste_img(play_bg, "昵称", (100, 20))
         await simple_paste_img(play_bg, player["nickName"][:8], (100, 60))

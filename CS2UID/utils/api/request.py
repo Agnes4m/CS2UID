@@ -1,6 +1,6 @@
 import json as js
 from copy import deepcopy
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypeAlias, TypeGuard
 
 import httpx
 
@@ -56,14 +56,20 @@ from .models import (
 )
 from .models_5e import SearchRequest5, UserHomeDetail5, UserSeason5
 from .perf import get_coalescer, get_pool, token_manager
+from .perf.pool import QueryValue
 from .safe_log import safe_log_response
 
 # 网络错误码
 NETWORK_ERROR = -999
 TOKEN_MISSING = -1
 
+METHOD = Literal["GET", "POST"]
 
-def _is_success_response(data: Any) -> bool:
+JsonValue: TypeAlias = str | int | float | bool | list[str]
+"""JSON 请求体允许的取值类型。"""
+
+
+def _is_success_response(data: object) -> bool:
     """仅当响应体表明业务成功时才缓存,避免缓存 4013 等错误响应。"""
     if not isinstance(data, dict):
         return False
@@ -71,7 +77,7 @@ def _is_success_response(data: Any) -> bool:
     return code is None or code == 0
 
 
-def _check_api_error(data: Any) -> int | None:
+def _check_api_error(data: object) -> int | None:
     """如果响应体中 statusCode != 0,返回 int 错误码;否则返回 None。"""
     if not isinstance(data, dict):
         return None
@@ -81,7 +87,232 @@ def _check_api_error(data: Any) -> int | None:
     return None
 
 
-METHOD = Literal["GET", "POST"]
+def _error_code(value: object) -> int:
+    """把响应体里的错误字段收敛成 int 错误码。"""
+    return value if isinstance(value, int) else NETWORK_ERROR
+
+
+def _parse_json(resp: httpx.Response) -> dict[str, object]:
+    """解析响应 JSON,失败时返回 NETWORK_ERROR 包装。"""
+    text = resp.text
+    try:
+        payload: object = js.loads(text)
+    except ValueError:
+        logger.warning(f"[CS2] 响应非 JSON: {text[:200]}")
+        return {
+            "result": {"error_code": NETWORK_ERROR, "data": text},
+        }
+    if isinstance(payload, dict):
+        return {str(key): value for key, value in payload.items()}
+    logger.warning(f"[CS2] 响应 JSON 非对象: {text[:200]}")
+    return {
+        "result": {"error_code": NETWORK_ERROR, "data": text},
+    }
+
+
+def _format_error(payload: object, label: str) -> int:
+    """响应结构与预期不符时记录日志并返回网络错误码。"""
+    logger.warning(
+        f"[CS2] {label}响应结构异常: {safe_log_response(str(payload), 200)}"
+    )
+    return NETWORK_ERROR
+
+
+def _is_user_season_score(value: object) -> TypeGuard[UserSeasonScore]:
+    """校验完美平台赛季分响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("code"), int) and isinstance(
+        value.get("data"), list
+    )
+
+
+def _is_user_info(value: object) -> TypeGuard[UserInfo]:
+    """校验完美平台用户信息响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("code"), int) and isinstance(
+        value.get("data"), dict
+    )
+
+
+def _is_user_detail_request(value: object) -> TypeGuard[UserDetailRequest]:
+    """校验完美平台用户详情响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return "statusCode" in value and isinstance(value.get("data"), dict)
+
+
+def _is_steam_get_request(value: object) -> TypeGuard[SteamGetRequest]:
+    """校验 Steam 库存响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("code"), int) and isinstance(
+        value.get("result"), dict
+    )
+
+
+def _is_user_match_request(value: object) -> TypeGuard[UserMatchRequest]:
+    """校验完美平台对战信息响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return "statusCode" in value and isinstance(value.get("data"), dict)
+
+
+def _is_user_homedetail_request(
+    value: object,
+) -> TypeGuard[UserHomedetailRequest]:
+    """校验国服个人信息响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return "statusCode" in value and isinstance(value.get("data"), dict)
+
+
+def _is_user_fall_request(value: object) -> TypeGuard[UserFallRequest]:
+    """校验掉落箱子响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("code"), int) and isinstance(
+        value.get("result"), dict
+    )
+
+
+def _is_user_search_request(value: object) -> TypeGuard[UserSearchRequest]:
+    """校验完美平台玩家搜索响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("code"), int) and isinstance(
+        value.get("result"), list
+    )
+
+
+def _is_match_titel(value: object) -> TypeGuard[MatchTitel]:
+    """校验对局 MVP 响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("steamid"), str) and isinstance(
+        value.get("nickName"), str
+    )
+
+
+def _is_match_total(value: object) -> TypeGuard[MatchTotal]:
+    """校验对局详情响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("base"), dict) and isinstance(
+        value.get("players"), list
+    )
+
+
+def _is_match_advance(value: object) -> TypeGuard[MatchAdvance]:
+    """校验对局其他数据响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("steamId"), str)
+
+
+def _is_event_match_list_response(
+    value: object,
+) -> TypeGuard[EventMatchListResponse]:
+    """校验赛事对局列表响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("code"), int) and isinstance(
+        value.get("result"), dict
+    )
+
+
+def _is_event_card_detail_response(
+    value: object,
+) -> TypeGuard[EventCardDetailResponse]:
+    """校验赛事日历响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("code"), int) and isinstance(
+        value.get("result"), list
+    )
+
+
+def _is_event_vrs_invites_response(
+    value: object,
+) -> TypeGuard[EventVrsInvitesResponse]:
+    """校验 VRS 邀请赛事列表响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("code"), int) and isinstance(
+        value.get("result"), list
+    )
+
+
+def _is_event_match_detail_response(
+    value: object,
+) -> TypeGuard[EventMatchDetailResponse]:
+    """校验赛事对局详情响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("code"), int) and isinstance(
+        value.get("result"), dict
+    )
+
+
+def _is_event_player_analysis_response(
+    value: object,
+) -> TypeGuard[EventPlayerAnalysisResponse]:
+    """校验对局选手分析响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("code"), int) and isinstance(
+        value.get("result"), list
+    )
+
+
+def _is_match_share_response(value: object) -> TypeGuard[MatchShareResponse]:
+    """校验赛事分享响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("code"), int) and isinstance(
+        value.get("result"), dict
+    )
+
+
+def _is_event_list_response(value: object) -> TypeGuard[EventListResponse]:
+    """校验赛事列表响应结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("code"), int) and isinstance(
+        value.get("result"), dict
+    )
+
+
+def _is_search_request5_list(value: object) -> TypeGuard[list[SearchRequest5]]:
+    """校验 5E 玩家搜索结果列表结构。"""
+    if not isinstance(value, list):
+        return False
+    return all(
+        isinstance(item, dict)
+        and isinstance(item.get("username"), str)
+        and isinstance(item.get("domain"), str)
+        for item in value
+    )
+
+
+def _is_user_home_detail5(value: object) -> TypeGuard[UserHomeDetail5]:
+    """校验 5E 玩家个人信息结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("user"), dict) and isinstance(
+        value.get("season_data"), dict
+    )
+
+
+def _is_user_season5(value: object) -> TypeGuard[UserSeason5]:
+    """校验 5E 赛季数据结构。"""
+    if not isinstance(value, dict):
+        return False
+    return isinstance(value.get("match_data"), dict) and isinstance(
+        value.get("max_data"), dict
+    )
+
 
 _PF_HEADER: dict[str, str] = {
     "User-Agent": (
@@ -100,27 +331,10 @@ _5E_HEADER: dict[str, str] = {
 }
 
 
-def _parse_json(resp: httpx.Response) -> dict[str, Any] | int:
-    """解析响应 JSON,失败时返回 NETWORK_ERROR 包装。"""
-    text = resp.text
-    try:
-        return cast(dict[str, Any], resp.json())
-    except (ValueError, js.JSONDecodeError):
-        try:
-            return cast(dict[str, Any], js.loads(text))
-        except (ValueError, js.JSONDecodeError):
-            logger.warning(f"[CS2] 响应非 JSON: {text[:200]}")
-            return {
-                "result": {"error_code": NETWORK_ERROR, "data": text},
-            }
-
-
 class PerfectWorldApi:
     """完美世界平台 API 客户端。"""
 
-    ssl_verify = False
-
-    async def get_token(self):
+    async def get_token(self) -> list[str] | None:
         return await token_manager.get_random_token("pf")
 
     async def _do_request(
@@ -128,10 +342,10 @@ class PerfectWorldApi:
         method: METHOD,
         url: str,
         header: dict[str, str],
-        params: dict[str, Any] | None,
-        json: dict[str, Any] | None,
-        data: dict[str, Any] | None,
-    ) -> dict[str, Any] | int:
+        params: dict[str, QueryValue] | None,
+        json: dict[str, JsonValue] | None,
+        data: dict[str, str] | None,
+    ) -> dict[str, object] | int:
         pool = get_pool()
         resp = await pool.request(
             method,
@@ -146,20 +360,15 @@ class PerfectWorldApi:
         )
 
         raw = _parse_json(resp)
-        if isinstance(raw, int):
+        result = raw.get("result")
+        if not isinstance(result, dict):
             return raw
-
-        try:
-            if not raw.get("result"):
-                return raw
-        except AttributeError:
-            return raw
-
-        result = raw.get("result", {})
-        if "error_code" in result:
-            return result["error_code"]
-        if raw.get("code") not in (0, 1):
-            return raw["code"]
+        error_code = result.get("error_code")
+        if error_code is not None:
+            return _error_code(error_code)
+        code = raw.get("code")
+        if code not in (0, 1):
+            return _error_code(code)
         return raw
 
     async def _pf_request(
@@ -167,11 +376,11 @@ class PerfectWorldApi:
         url: str,
         method: METHOD = "GET",
         header: dict[str, str] | None = None,
-        params: dict[str, Any] | None = None,
-        json: dict[str, Any] | None = None,
-        data: dict[str, Any] | None = None,
+        params: dict[str, QueryValue] | None = None,
+        json: dict[str, JsonValue] | None = None,
+        data: dict[str, str] | None = None,
         pwasteamid: str | None = None,
-    ) -> dict[str, Any] | int:
+    ) -> dict[str, object] | int:
         merged_header = (
             deepcopy(header) if header is not None else deepcopy(_PF_HEADER)
         )
@@ -180,7 +389,7 @@ class PerfectWorldApi:
         if json:
             method = "POST"
 
-        async def _do() -> dict[str, Any] | int:
+        async def _do() -> dict[str, object] | int:
             return await self._do_request(
                 method, url, merged_header, params, json, data
             )
@@ -192,7 +401,7 @@ class PerfectWorldApi:
             )
         return await _do()
 
-    async def get_season_scoce(self, uid: str) -> UserSeasonScore | int:
+    async def get_season_soyce(self, uid: str) -> UserSeasonScore | int:
         uid_token = await self.get_token()
         if uid_token is None:
             return TOKEN_MISSING
@@ -203,15 +412,15 @@ class PerfectWorldApi:
         )
         if isinstance(data, int):
             return data
-        return cast(UserSeasonScore, data)
+        if _is_user_season_score(data):
+            return data
+        return _format_error(data, "赛季分")
 
     async def get_userinfo(self, uid: str) -> UserInfo | int:
         uid_token = await self.get_token()
         if uid_token is None:
             return TOKEN_MISSING
         token = uid_token[-1]
-        if token is None:
-            return TOKEN_MISSING
         header = deepcopy(_PF_HEADER)
         header["pwasteamid"] = uid
         header["Accept"] = "application/json, text/plain, */*"
@@ -220,9 +429,10 @@ class PerfectWorldApi:
             header=header,
             method="POST",
             data={
-                "with_green_info": 1,
-                "with_perfect_power": 1,
-                "with_roles": 1,
+                # 表单编码的值按字符串发送,与 httpx 直接传 int 的字节一致
+                "with_green_info": "1",
+                "with_perfect_power": "1",
+                "with_roles": "1",
                 "with_ladder_info": "1",
                 "access_token": token,
                 "lang": "zh",
@@ -230,13 +440,15 @@ class PerfectWorldApi:
         )
         if isinstance(data, int):
             return data
-        return cast(UserInfo, data)
+        if _is_user_info(data):
+            return data
+        return _format_error(data, "用户信息")
 
     async def get_userdetail(
         self, uid: str, season: str = ""
     ) -> UserDetailRequest | int:
         cached = cs2_cache.get("pf", uid, "get_userdetail", season=season)
-        if cached is not None:
+        if _is_user_detail_request(cached):
             logger.debug(f"[CS2][PF][Cache] get_userdetail 命中 uid={uid}")
             return cached
 
@@ -267,15 +479,17 @@ class PerfectWorldApi:
         if err is not None:
             return err
 
-        if _is_success_response(data):
-            cs2_cache.set(
-                "pf", uid, "get_userdetail", data, ttl=300, season=season
-            )
-        return cast(UserDetailRequest, data)
+        if _is_user_detail_request(data):
+            if _is_success_response(data):
+                cs2_cache.set(
+                    "pf", uid, "get_userdetail", data, ttl=300, season=season
+                )
+            return data
+        return _format_error(data, "用户详情")
 
     async def get_steamgoods(self, uid: str) -> SteamGetRequest | int:
         cached = cs2_cache.get("pf", uid, "get_steamgoods")
-        if cached is not None:
+        if _is_steam_get_request(cached):
             logger.debug(f"[CS2][PF][Cache] get_steamgoods 命中 uid={uid}")
             return cached
 
@@ -299,9 +513,11 @@ class PerfectWorldApi:
         if err is not None:
             return err
 
-        if _is_success_response(data):
-            cs2_cache.set("pf", uid, "get_steamgoods", data, ttl=300)
-        return cast(SteamGetRequest, data)
+        if _is_steam_get_request(data):
+            if _is_success_response(data):
+                cs2_cache.set("pf", uid, "get_steamgoods", data, ttl=300)
+            return data
+        return _format_error(data, "Steam库存")
 
     async def get_csgopfmatch(
         self, uid: str, csgoSeasonId: int, type: int
@@ -333,14 +549,16 @@ class PerfectWorldApi:
         )
         if isinstance(data, int):
             return data
-        return cast(UserMatchRequest, data)
+        if _is_user_match_request(data):
+            return data
+        return _format_error(data, "对战信息")
 
     async def get_csgohomedetail(
         self, uid: str, search_number: int = 11
     ) -> UserHomedetailRequest | int:
         """国服个人信息。"""
         cached = cs2_cache.get("pf", uid, "get_csgohomedetail")
-        if cached is not None:
+        if _is_user_homedetail_request(cached):
             logger.debug(f"[CS2][PF][Cache] get_csgohomedetail 命中 uid={uid}")
             return cached
 
@@ -369,9 +587,11 @@ class PerfectWorldApi:
         if err is not None:
             return err
 
-        if _is_success_response(data):
-            cs2_cache.set("pf", uid, "get_csgohomedetail", data, ttl=300)
-        return cast(UserHomedetailRequest, data)
+        if _is_user_homedetail_request(data):
+            if _is_success_response(data):
+                cs2_cache.set("pf", uid, "get_csgohomedetail", data, ttl=300)
+            return data
+        return _format_error(data, "国服个人信息")
 
     async def get_fall(self, uid: str) -> UserFallRequest | int:
         """获取掉落箱子信息。"""
@@ -390,7 +610,9 @@ class PerfectWorldApi:
         )
         if isinstance(data, int):
             return data
-        return cast(UserFallRequest, data)
+        if _is_user_fall_request(data):
+            return data
+        return _format_error(data, "掉落箱子")
 
     async def search_player(self, keyword: str) -> UserSearchRequest | int:
         """搜索玩家信息。"""
@@ -410,7 +632,9 @@ class PerfectWorldApi:
         )
         if isinstance(data, int):
             return data
-        return cast(UserSearchRequest, data)
+        if _is_user_search_request(data):
+            return data
+        return _format_error(data, "玩家搜索")
 
     async def get_match_mvp(self, matchid: str) -> MatchTitel | int:
         """搜索对局 MVP 信息。"""
@@ -429,8 +653,11 @@ class PerfectWorldApi:
         if isinstance(data, int):
             return data
         if data.get("statusCode") != 0:
-            return data.get("data", NETWORK_ERROR)
-        return cast(MatchTitel, data["data"])
+            return _error_code(data.get("data", NETWORK_ERROR))
+        payload = data.get("data")
+        if _is_match_titel(payload):
+            return payload
+        return _format_error(data, "对局MVP")
 
     async def get_match_detail(self, matchid: str) -> MatchTotal | int:
         """搜索对局详情信息。"""
@@ -453,8 +680,11 @@ class PerfectWorldApi:
         if isinstance(data, int):
             return data
         if data.get("statusCode") != 0:
-            return cast(str, data.get("data", NETWORK_ERROR))
-        return cast(MatchTotal, data["data"])
+            return _error_code(data.get("data", NETWORK_ERROR))
+        payload = data.get("data")
+        if _is_match_total(payload):
+            return payload
+        return _format_error(data, "对局详情")
 
     async def get_match_advance(self, matchid: str) -> MatchAdvance | int:
         """搜索对局其他数据。"""
@@ -473,8 +703,11 @@ class PerfectWorldApi:
         if isinstance(data, int):
             return data
         if data.get("statusCode") != 0:
-            return cast(str, data.get("data", NETWORK_ERROR))
-        return cast(MatchAdvance, data["data"])
+            return _error_code(data.get("data", NETWORK_ERROR))
+        payload = data.get("data")
+        if _is_match_advance(payload):
+            return payload
+        return _format_error(data, "对局其他数据")
 
     async def get_event_match_list(
         self, match_time: str = ""
@@ -504,7 +737,7 @@ class PerfectWorldApi:
             "EsportsApp Version=4.0.9.215"
         )
 
-        params: dict[str, str] = {}
+        params: dict[str, QueryValue] = {}
         if match_time:
             params["matchTime"] = match_time
 
@@ -518,7 +751,9 @@ class PerfectWorldApi:
         err = _check_api_error(data)
         if err is not None:
             return err
-        return cast(EventMatchListResponse, data)
+        if _is_event_match_list_response(data):
+            return data
+        return _format_error(data, "赛事对局列表")
 
     async def get_event_card_detail(
         self, start_date: str, end_date: str
@@ -557,7 +792,9 @@ class PerfectWorldApi:
         err = _check_api_error(data)
         if err is not None:
             return err
-        return cast(EventCardDetailResponse, data)
+        if _is_event_card_detail_response(data):
+            return data
+        return _format_error(data, "赛事日历")
 
     async def get_vrs_invites(self) -> EventVrsInvitesResponse | int:
         """获取 VRS 邀请赛事列表。"""
@@ -593,7 +830,9 @@ class PerfectWorldApi:
         err = _check_api_error(data)
         if err is not None:
             return err
-        return cast(EventVrsInvitesResponse, data)
+        if _is_event_vrs_invites_response(data):
+            return data
+        return _format_error(data, "VRS邀请列表")
 
     async def get_event_match_detail(
         self, match_id: int
@@ -632,7 +871,9 @@ class PerfectWorldApi:
         err = _check_api_error(data)
         if err is not None:
             return err
-        return cast(EventMatchDetailResponse, data)
+        if _is_event_match_detail_response(data):
+            return data
+        return _format_error(data, "赛事对局详情")
 
     async def get_player_analysis(
         self, match_id: int
@@ -671,7 +912,9 @@ class PerfectWorldApi:
         err = _check_api_error(data)
         if err is not None:
             return err
-        return cast(EventPlayerAnalysisResponse, data)
+        if _is_event_player_analysis_response(data):
+            return data
+        return _format_error(data, "选手分析")
 
     async def get_match_share(self, match_id: int) -> MatchShareResponse | int:
         """获取赛事分享信息(含eventName用作标题)。"""
@@ -708,7 +951,9 @@ class PerfectWorldApi:
         err = _check_api_error(data)
         if err is not None:
             return err
-        return cast(MatchShareResponse, data)
+        if _is_match_share_response(data):
+            return data
+        return _format_error(data, "赛事分享")
 
     async def get_event_list(
         self,
@@ -763,7 +1008,9 @@ class PerfectWorldApi:
         err = _check_api_error(data)
         if err is not None:
             return err
-        return cast(EventListResponse, data)
+        if _is_event_list_response(data):
+            return data
+        return _format_error(data, "赛事列表")
 
 
 # ponytail: x-ca 签名未实际验证, bare request 即可
@@ -772,9 +1019,7 @@ class PerfectWorldApi:
 class FiveEApi:
     """5E 平台 API 客户端。"""
 
-    ssl_verify = False
-
-    async def get_stoken(self):
+    async def get_stoken(self) -> list[str] | None:
         return await token_manager.get_random_token("5e")
 
     async def _5e_request(
@@ -782,11 +1027,11 @@ class FiveEApi:
         url: str,
         method: METHOD = "GET",
         header: dict[str, str] | None = None,
-        params: dict[str, Any] | None = None,
-        json: dict[str, Any] | None = None,
-        data: dict[str, Any] | None = None,
+        params: dict[str, QueryValue] | None = None,
+        json: dict[str, JsonValue] | None = None,
+        data: dict[str, str] | None = None,
         pwasteamid: str | None = None,
-    ) -> dict[str, Any] | int:
+    ) -> dict[str, object] | int:
         merged_header = (
             deepcopy(header) if header is not None else deepcopy(_5E_HEADER)
         )
@@ -809,10 +1054,8 @@ class FiveEApi:
         )
 
         raw = _parse_json(resp)
-        if isinstance(raw, int):
-            return raw
         if raw.get("success") is not True or raw.get("errcode") != 0:
-            return raw.get("errcode", NETWORK_ERROR)
+            return _error_code(raw.get("errcode", NETWORK_ERROR))
         return raw
 
     async def search_player(self, keyword: str) -> list[SearchRequest5] | int:
@@ -831,7 +1074,12 @@ class FiveEApi:
         )
         if isinstance(data, int):
             return data
-        return cast(list[SearchRequest5], data["data"]["list"])
+        payload = data.get("data")
+        if isinstance(payload, dict):
+            items = payload.get("list")
+            if _is_search_request5_list(items):
+                return items
+        return _format_error(data, "5E玩家搜索")
 
     async def get_user_detail(
         self,
@@ -840,7 +1088,7 @@ class FiveEApi:
     ) -> UserHomeDetail5 | int:
         """获取玩家信息。"""
         cached = cs2_cache.get("5e", domain, "get_user_detail")
-        if cached is not None:
+        if _is_user_home_detail5(cached):
             logger.debug(
                 f"[CS2][5E][Cache] get_user_detail 命中 domain={domain}"
             )
@@ -861,8 +1109,11 @@ class FiveEApi:
         if isinstance(data, int):
             return data
 
-        cs2_cache.set("5e", domain, "get_user_detail", data, ttl=300)
-        return cast(UserHomeDetail5, data["data"])
+        payload = data.get("data")
+        if _is_user_home_detail5(payload):
+            cs2_cache.set("5e", domain, "get_user_detail", payload, ttl=300)
+            return payload
+        return _format_error(data, "5E玩家信息")
 
     async def get_user_homepage(
         self,
@@ -899,7 +1150,7 @@ class FiveEApi:
         cached = cs2_cache.get(
             "5e", domain, "get_user_homeall", year=year, season=season
         )
-        if cached is not None:
+        if _is_user_season5(cached):
             logger.debug(
                 f"[CS2][5E][Cache] get_user_homeall 命中 domain={domain}"
             )
@@ -921,16 +1172,19 @@ class FiveEApi:
         if isinstance(data, int):
             return data
 
-        cs2_cache.set(
-            "5e",
-            domain,
-            "get_user_homeall",
-            data,
-            ttl=300,
-            year=year,
-            season=season,
-        )
-        return cast(UserSeason5, data["data"])
+        payload = data.get("data")
+        if _is_user_season5(payload):
+            cs2_cache.set(
+                "5e",
+                domain,
+                "get_user_homeall",
+                payload,
+                ttl=300,
+                year=year,
+                season=season,
+            )
+            return payload
+        return _format_error(data, "5E年度信息")
 
     async def get_my_v2(
         self,
@@ -964,17 +1218,14 @@ class FiveEApi:
                 return 1
             token = uid_token[1]
 
-        body = js.dumps(
-            {
-                "first_type": first_type or [],
-                "domain": domain,
-                "limit": limit,
-                "key_word": key_word,
-                "page": page,
-                "sort_key": sort_key,
-            },
-            separators=(",", ":"),
-        )
+        body: dict[str, JsonValue] = {
+            "first_type": first_type or [],
+            "domain": domain,
+            "limit": limit,
+            "key_word": key_word,
+            "page": page,
+            "sort_key": sort_key,
+        }
         header: dict[str, str] = {
             **_5E_HEADER,
             "token": token,
@@ -984,7 +1235,7 @@ class FiveEApi:
             InventoryAPI,
             header=header,
             method="POST",
-            data=body,
+            json=body,
         )
 
     async def get_player_advanced(

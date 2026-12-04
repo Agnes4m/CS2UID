@@ -1,9 +1,11 @@
 import math
+from pathlib import Path
 
 from PIL import Image, ImageDraw
 
 from gsuid_core.logger import logger
-from gsuid_core.utils.image.convert import convert_img
+from gsuid_core.pool import to_thread
+from gsuid_core.utils.image.convert import convert_img, text2pic
 from gsuid_core.utils.image.image_tools import draw_pic_with_ring, easy_paste
 
 from ..utils.api.models import UserDetailData
@@ -11,38 +13,49 @@ from ..utils.csgo_api import pf_api
 from ..utils.csgo_font import csgo_font_20, csgo_font_30, csgo_font_42
 from ..utils.error_reply import get_error, not_msg
 from .csgo_path import TEXTURE
-from .utils import assign_rank, batch_download_images
+from .utils import assign_rank, batch_download_images, mask_steam_id
+
+_PLACEHOLDER_SIZE = (200, 600)
 
 
 async def get_csgo_info_img(uid: str, season: str = "") -> str | bytes:
     detail = await pf_api.get_userdetail(uid, season)
 
-    # logger.info(detail)
     if isinstance(detail, int):
         return get_error(detail)
 
-    try:
-        if detail["statusCode"] != 0:
-            return f"数据过期，错误代码为{detail['statusCode']}"
-    except Exception:
-        logger.warning("获取用户详情失败！")
+    if str(detail["statusCode"]) != "0":
+        return f"数据过期，错误代码为{detail['statusCode']}"
+
+    logger.debug(f"[CS2][PF] 用户信息 uid={uid} season={season}")
 
     if len(detail["data"]["scoreList"]) == 0:
-        from gsuid_core.utils.image.convert import text2pic
-
         return await text2pic(
-            f"⚠️ {not_msg}\nSteamID: {uid}\n请确认该账号是否在完美平台打过天梯/对战",
+            f"⚠️ {not_msg}\nSteamID: {mask_steam_id(uid)}\n"
+            "请确认该账号是否在完美平台打过天梯/对战",
         )
     return await draw_csgo_info_img(detail["data"])
 
 
+def _open_rgba(path: Path) -> Image.Image:
+    """打开贴图并转 RGBA(同步重活, 必须经 to_thread 调用)"""
+    with Image.open(path) as img:
+        img.load()
+        return img.convert("RGBA")
+
+
+def _pick_image(images: dict[str, Image.Image], url: str) -> Image.Image:
+    """取已下载好的图片, 缺失时返回黑色占位图"""
+    if url in images:
+        return images[url]
+    return Image.new("RGBA", _PLACEHOLDER_SIZE, (0, 0, 0, 255))
+
+
 async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
     if not detail:
-        return "token已过期"
+        return "数据已过期，请重新查询"
 
     # 提取用户信息
-    name = detail["name"]
-    uid = f"{detail['steamId'][:4]}********{detail['steamId'][12:]}"
     avatar = detail["avatar"]
 
     # 收集所有需要下载的图片 URL
@@ -60,43 +73,56 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
     # 批量下载所有图片
     downloaded_images = await batch_download_images(url_list)
 
+    rank_score = detail["pvpScore"]
+    rank = await assign_rank(rank_score)
+
+    head = _pick_image(downloaded_images, detail["avatar"])
+    round_head = await to_thread(draw_pic_with_ring)(head, 100)
+
+    img = await to_thread(_render_csgo_info_img)(
+        detail, downloaded_images, rank, rank_score, round_head
+    )
+    return await convert_img(img)
+
+
+def _render_csgo_info_img(
+    detail: UserDetailData,
+    downloaded_images: dict[str, Image.Image],
+    rank: tuple[str, float],
+    rank_score: int,
+    round_head: Image.Image,
+) -> Image.Image:
+    """渲染个人信息大图(纯 PIL 重活, 必须经 to_thread 调用)"""
+    name = detail["name"]
+    uid = mask_steam_id(detail["steamId"])
+
     # 背景图
-    img = Image.open(TEXTURE / "base" / "bg.jpg")
-    img_bg = Image.open(TEXTURE / "bg" / "1.jpg").resize((1000, 2400))
+    img = _open_rgba(TEXTURE / "base" / "bg.jpg")
+    img_bg = _open_rgba(TEXTURE / "bg" / "1.jpg").resize((1000, 2400))
     img_bg_out = create_background(img_bg)
     img.paste(img_bg_out, (0, 0), img_bg_out)
 
     # 标题
-    titel_img = Image.open(TEXTURE / "base" / "title_bg.png")
-    head = downloaded_images.get(
-        avatar, Image.new("RGBA", (200, 600), (0, 0, 0, 255))
-    )
-    round_head = await draw_pic_with_ring(head, 100)
-
+    titel_img = _open_rgba(TEXTURE / "base" / "title_bg.png")
     place_avatar_in_title(titel_img, round_head, name, uid)
 
     # 颜色小标识
-    await add_summary_and_stars(titel_img, detail)
-
-    rank_scoce = detail["pvpScore"]
-    rank = await assign_rank(rank_scoce)
+    add_summary_and_stars(titel_img, detail)
 
     img.paste(titel_img, (0, 55), titel_img)
 
     # 基础信息表
-    main1_img = Image.open(TEXTURE / "base" / "banner.png")
+    main1_img = _open_rgba(TEXTURE / "base" / "banner.png")
     main1_draw = ImageDraw.Draw(main1_img)
     main1_draw.text((50, 10), "基础", (255, 255, 255, 255), csgo_font_42)
 
     img.paste(main1_img, (0, 350), main1_img)
 
     # 主信息
-    main2_img = Image.open(TEXTURE / "base" / "base_bg.png")
+    main2_img = _open_rgba(TEXTURE / "base" / "base_bg.png")
     if detail["stars"] < 10:
-        rank_img = (
-            Image.open(TEXTURE / "base" / "rank_logo.png")
-            .convert("RGBA")
-            .resize((120, 120))
+        rank_img = _open_rgba(TEXTURE / "base" / "rank_logo.png").resize(
+            (120, 120)
         )
         rank_draw = ImageDraw.Draw(rank_img)
         rank_draw.text(
@@ -110,11 +136,7 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
         else:
             pj_img = "1.png"
 
-        rank_img = (
-            Image.open(TEXTURE / "rank" / pj_img)
-            .convert("RGBA")
-            .resize((100, 120))
-        )
+        rank_img = _open_rgba(TEXTURE / "rank" / pj_img).resize((100, 120))
 
     easy_paste(main2_img, rank_img, (100, 100), "cc")
     if detail["stars"] > 0:
@@ -165,7 +187,7 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
         "mm",
     )
     main2_draw.text(
-        (105, 230), str(rank_scoce), (255, 255, 255, 255), csgo_font_42, "mm"
+        (105, 230), str(rank_score), (255, 255, 255, 255), csgo_font_42, "mm"
     )
     main2_draw.text(
         (260, 230),
@@ -206,7 +228,7 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
     img.paste(main2_img, (0, 410), main2_img)
 
     # 地图信息表
-    main1_img = Image.open(TEXTURE / "base" / "banner.png")
+    main1_img = _open_rgba(TEXTURE / "base" / "banner.png")
     main1_draw = ImageDraw.Draw(main1_img)
     main1_draw.text((50, 10), "地图", (255, 255, 255, 255), csgo_font_42)
 
@@ -215,19 +237,13 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
     # 地图
     for i in range(min(4, len(detail["hotMaps"]))):
         usr_map = detail["hotMaps"][i]
-        # map_layer = Image.new("RGBA", (480, 180), (0, 0, 0, 0))
-        # 750*480
 
-        map_img = downloaded_images.get(
-            usr_map["mapImage"], Image.new("RGBA", (200, 600), (0, 0, 0, 255))
-        )
+        map_img = _pick_image(downloaded_images, usr_map["mapImage"])
         map_img = map_img.resize((470, 180))
         new_alpha = Image.new("L", map_img.size, 90)
         map_img = Image.merge("RGBA", (map_img.split()[:3] + (new_alpha,)))
 
-        map_logo = downloaded_images.get(
-            usr_map["mapLogo"], Image.new("RGBA", (200, 600), (0, 0, 0, 255))
-        )
+        map_logo = _pick_image(downloaded_images, usr_map["mapLogo"])
         map_logo = map_logo.resize((50, 50))
         easy_paste(map_img, map_logo, (40, 100), "cc")
         map_draw = ImageDraw.Draw(map_img)
@@ -246,7 +262,8 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
             "mm",
         )
         map_draw.text((180, 120), "场次", "white", csgo_font_20, "mm")
-        avg_win = usr_map["winCount"] / usr_map["totalMatch"]
+        total_match = usr_map["totalMatch"]
+        avg_win = usr_map["winCount"] / total_match if total_match else 0.0
         map_draw.text(
             (260, 80),
             f"{avg_win * 100:.1f}%",
@@ -257,8 +274,8 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
         map_draw.text(
             (260, 120), "胜率", (255, 255, 255, 255), csgo_font_20, "mm"
         )
-        avg_rat = usr_map["ratingSum"] / usr_map["totalMatch"]
-        adr = usr_map["totalAdr"] / usr_map["totalMatch"]
+        avg_rat = usr_map["ratingSum"] / total_match if total_match else 0.0
+        adr = usr_map["totalAdr"] / total_match if total_match else 0.0
         map_draw.text(
             (380, 80),
             f"{avg_rat:.2f} / {adr:.0f}",
@@ -274,7 +291,7 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
         img.paste(map_img, (site_x, site_y), map_img)
 
     # 武器信息表
-    main3_img = Image.open(TEXTURE / "base" / "banner.png")
+    main3_img = _open_rgba(TEXTURE / "base" / "banner.png")
     main3_draw = ImageDraw.Draw(main3_img)
     main3_draw.text((50, 10), "武器", (255, 255, 255, 255), csgo_font_42)
 
@@ -284,12 +301,10 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
     for i in range(min(8, len(detail["hotWeapons2"]))):
         usr_weapon = detail["hotWeapons2"][i]
 
-        base_img = Image.open(TEXTURE / "base" / "weapon_bg.png").resize(
+        base_img = _open_rgba(TEXTURE / "base" / "weapon_bg.png").resize(
             (500, 110)
         )
-        weapon_img = downloaded_images.get(
-            usr_weapon["image"], Image.new("RGBA", (200, 600), (0, 0, 0, 255))
-        )
+        weapon_img = _pick_image(downloaded_images, usr_weapon["image"])
         weapon_img = weapon_img.resize(
             (int(weapon_img.size[0] * 0.2), int(weapon_img.size[1] * 0.2))
         )
@@ -317,34 +332,29 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
             csgo_font_20,
             "mm",
         )
-        fsa = (
-            f"{usr_weapon['firstShotAccuracy'] * 100:.2f}%"
-            if usr_weapon["firstShotAccuracy"] is not None
-            else "N/A"
-        )
-        if usr_weapon["sprayAccuracy"] is None:
-            weapon_draw.text(
-                (285, 60),
-                fsa,
-                (255, 255, 255, 255),
-                csgo_font_20,
-                "mm",
-            )
-        else:
-            weapon_draw.text(
-                (285, 60),
-                f"{usr_weapon['sprayAccuracy'] * 100:.2f}%",
-                (255, 255, 255, 255),
-                csgo_font_20,
-                "mm",
-            )
-        hdr = (
-            f"{usr_weapon['headshotRate'] * 100:.2f}"
-            if usr_weapon["headshotRate"] is not None
-            else 0
-        )
+        first_shot = usr_weapon["firstShotAccuracy"]
         weapon_draw.text(
-            (430, 31), f"{hdr}", (255, 255, 255, 255), csgo_font_20, "mm"
+            (285, 60),
+            f"{first_shot * 100:.2f}%" if first_shot is not None else "N/A",
+            (255, 255, 255, 255),
+            csgo_font_20,
+            "mm",
+        )
+        spray = usr_weapon["sprayAccuracy"]
+        weapon_draw.text(
+            (285, 60),
+            f"{spray * 100:.2f}%" if spray is not None else "N/A",
+            (255, 255, 255, 255),
+            csgo_font_20,
+            "mm",
+        )
+        headshot_rate = usr_weapon["headshotRate"]
+        weapon_draw.text(
+            (430, 31),
+            f"{headshot_rate * 100:.2f}" if headshot_rate is not None else "0",
+            (255, 255, 255, 255),
+            csgo_font_20,
+            "mm",
         )
 
         site_x = 0 if i % 2 == 0 else 500
@@ -352,7 +362,7 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
         img.paste(base_img, (site_x, site_y), base_img)
 
     # 天梯段位
-    main4_img = Image.open(TEXTURE / "base" / "banner.png")
+    main4_img = _open_rgba(TEXTURE / "base" / "banner.png")
     main4_draw = ImageDraw.Draw(main4_img)
     main4_draw.text((50, 10), "分数曲线", (255, 255, 255, 255), csgo_font_42)
     img.paste(main4_img, (0, 1880), main4_img)
@@ -401,32 +411,27 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
                 font=csgo_font_20,
             )
 
-        points = []
+        curve_points: list[tuple[float, float]] = []
         for i, score in enumerate(reversed(score_list)):
             x = padding + i * (width - 2 * padding) / (len(score_list) - 1)
             y = height - padding - (score - y_start) * scale
-            points.append((x, y))
+            curve_points.append((x, y))
 
             draw.ellipse((x - 6, y - 6, x + 6, y + 6), fill="blue")
             draw.text(
                 (x - 15, y - 30), str(score), fill="white", font=csgo_font_20
             )
 
-        draw.line(points, fill="yellow", width=3)
+        draw.line(curve_points, fill="yellow", width=3)
         img.paste(img_line, (0, 1900), img_line)
 
     # 五数据图
-    selected_keys = ["shot", "victory", "breach", "snipe", "prop"]
-    filter_data = {key: detail[key] for key in selected_keys}
-    selected_keys = {
-        "shot": "枪法",
-        "victory": "致胜",
-        "breach": "突破",
-        "snipe": "狙杀",
-        "prop": "道具",
-    }
     filtered_data = {
-        selected_keys[key]: filter_data[key] for key in selected_keys
+        "枪法": detail["shot"],
+        "致胜": detail["victory"],
+        "突破": detail["breach"],
+        "狙杀": detail["snipe"],
+        "道具": detail["prop"],
     }
     width = 400
     height = 400
@@ -439,7 +444,7 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
 
     num_vars = len(filtered_data)
     angle = 2 * math.pi / num_vars
-    points = []
+    radar_points: list[tuple[float, float]] = []
 
     for i, (_label, value) in enumerate(filtered_data.items()):
         x = center[0] + radius * (value / 10) * math.cos(
@@ -448,11 +453,11 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
         y = center[1] + radius * (value / 10) * math.sin(
             i * angle - math.pi / 2
         )
-        points.append((x, y))
+        radar_points.append((x, y))
 
         draw.line([center, (x, y)], fill="black", width=2)
 
-    template_points = []
+    template_points: list[tuple[float, float]] = []
     for i in range(num_vars):
         x = center[0] + radius * math.cos(i * angle - math.pi / 2)
         y = center[1] + radius * math.sin(i * angle - math.pi / 2)
@@ -460,9 +465,9 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
 
     draw.polygon(template_points, fill=(200, 200, 200, 255), outline="black")
 
-    draw.polygon(points, fill=(135, 206, 250, 128), outline="blue")
+    draw.polygon(radar_points, fill=(135, 206, 250, 128), outline="blue")
 
-    draw.line(points + [points[0]], fill="blue", width=2)
+    draw.line(radar_points + [radar_points[0]], fill="blue", width=2)
 
     for i, (_label, value) in enumerate(filtered_data.items()):
         x = center[0] + (radius + 30) * math.cos(i * angle - math.pi / 2)
@@ -481,10 +486,10 @@ async def draw_csgo_info_img(detail: UserDetailData) -> bytes | str:
     img.paste(five_img, (600, 1950), five_img)
 
     # 底
-    img_up = Image.open(TEXTURE / "base" / "footer.png")
+    img_up = _open_rgba(TEXTURE / "base" / "footer.png")
     img.paste(img_up, (0, 2340), img_up)
 
-    return await convert_img(img)
+    return img
 
 
 def create_background(img_bg: Image.Image) -> Image.Image:
@@ -504,11 +509,11 @@ def place_avatar_in_title(
     head_draw.line([(250, 150), (550, 150)], fill="white", width=2)
 
 
-async def add_summary_and_stars(
+def add_summary_and_stars(
     titel_img: Image.Image, detail: UserDetailData
 ) -> None:
     """在标题图像中添加评价和星级"""
-    pj_img = Image.open(TEXTURE / "base" / "blue.png")
+    pj_img = _open_rgba(TEXTURE / "base" / "blue.png")
     pj_text = detail["summary"]
     pj_draw = ImageDraw.Draw(pj_img)
     pj_draw.text(
@@ -517,7 +522,7 @@ async def add_summary_and_stars(
     titel_img.paste(pj_img, (235, 170), pj_img)
 
     if detail["stars"] > 0:
-        st_img = Image.open(TEXTURE / "base" / "red.png")
+        st_img = _open_rgba(TEXTURE / "base" / "red.png")
         st_text = detail["stars"]
         st_draw = ImageDraw.Draw(st_img)
         st_draw.text(

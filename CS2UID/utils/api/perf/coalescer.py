@@ -2,10 +2,12 @@
 
 import asyncio
 import hashlib
-from collections.abc import Awaitable, Callable
-from typing import Any
+from collections.abc import Callable, Coroutine
+from typing import Any, TypeVar
 
 from gsuid_core.logger import logger
+
+_T = TypeVar("_T")
 
 
 class RequestCoalescer:
@@ -18,12 +20,13 @@ class RequestCoalescer:
     场景：10个用户同时查询同一玩家的信息，只会发起1次网络请求
     """
 
-    def __init__(self):
-        self._pending: dict[str, asyncio.Task] = {}
-        self._lock = asyncio.Lock()
+    def __init__(self) -> None:
+        # 缓存值类型由调用点的泛型参数决定,这里只能按异构容器存
         self._results: dict[str, Any] = {}
+        self._pending: dict[str, asyncio.Task[Any]] = {}
+        self._lock = asyncio.Lock()
 
-    def _make_key(self, *args, **kwargs) -> str:
+    def _make_key(self, *args: object, **kwargs: object) -> str:
         """
         生成请求唯一标识
         用于判断是否是相同请求
@@ -36,8 +39,8 @@ class RequestCoalescer:
     async def get(
         self,
         key: str,
-        coro: Callable[[], Awaitable[Any]],
-    ) -> Any:
+        coro: Callable[[], Coroutine[Any, Any, _T]],
+    ) -> _T:
         """
         获取结果，如果已有相同请求在执行中则等待
 
@@ -75,8 +78,11 @@ class RequestCoalescer:
             self._pending.pop(key, None)
 
     async def request(
-        self, coro: Callable[[], Awaitable[Any]], *args, **kwargs
-    ) -> Any:
+        self,
+        coro: Callable[[], Coroutine[Any, Any, _T]],
+        *args: object,
+        **kwargs: object,
+    ) -> _T:
         """
         便捷方法，自动生成key并执行
 
@@ -90,11 +96,11 @@ class RequestCoalescer:
         key = self._make_key(*args, **kwargs)
         return await self.get(key, coro)
 
-    def get_cached(self, key: str) -> Any | None:
+    def get_cached(self, key: str) -> object | None:
         """直接获取已缓存的结果（不等待）"""
         return self._results.get(key)
 
-    def clear_cache(self, key: str | None = None):
+    def clear_cache(self, key: str | None = None) -> None:
         """清除缓存结果"""
         if key:
             self._results.pop(key, None)

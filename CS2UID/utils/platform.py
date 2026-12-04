@@ -1,14 +1,17 @@
 from typing import Literal
 
+from gsuid_core.bot import Bot
+from gsuid_core.models import Event
+
 from .database.models import CS2Bind
 from .error_reply import UID_HINT
 
 Platform = Literal["pf", "5e", "gf"]
 
 _PLATFORM_KEYWORDS: list[tuple[Platform, tuple[str, ...]]] = [
-    ("5e", ("5e", "5E")),
-    ("gf", ("官匹", "gp", "gf", "国服")),
-    ("pf", ("pf", "完美", "wanmei")),
+    ("5e", ("5E",)),
+    ("gf", ("官匹", "GP", "GF", "国服")),
+    ("pf", ("PF", "完美", "WANMEI")),
 ]
 
 
@@ -21,14 +24,14 @@ def detect_platform(text: str) -> Platform | None:
     upper = text.upper()
     for platform, keywords in _PLATFORM_KEYWORDS:
         for kw in keywords:
-            if kw.upper() in upper:
+            if kw in upper:
                 return platform
     return None
 
 
 async def resolve_uid_and_platform(
-    bot,
-    ev,
+    bot: Bot,
+    ev: Event,
     user_id: str,
     text: str,
 ) -> tuple[str | None, Platform | None, str | None]:
@@ -42,7 +45,7 @@ async def resolve_uid_and_platform(
     season = _parse_s_value(text)
     parts = text.split()
 
-    if platform == "5e":
+    if platform in ("5e", "gf"):
         uid = parts[1].strip() if len(parts) > 1 else None
         if not uid:
             domain = await CS2Bind.get_domain(user_id)
@@ -52,30 +55,23 @@ async def resolve_uid_and_platform(
             uid = await CS2Bind.get_uid_by_game(user_id, ev.bot_id)
         if not uid:
             return None, None, UID_HINT
-        return uid, "5e", season
-
-    if platform == "gf":
-        uid = parts[1].strip() if len(parts) > 1 else None
-        if not uid:
-            domain = await CS2Bind.get_domain(user_id)
-            if domain:
-                uid = domain
-        if not uid:
-            uid = await CS2Bind.get_uid_by_game(user_id, ev.bot_id)
-        if not uid:
-            return None, None, UID_HINT
-        return uid, "gf", season
+        return uid, platform, season
 
     uid = await get_uid(bot, ev, CS2Bind)
     if not uid:
         return None, None, UID_HINT
 
     bound_platform = await CS2Bind.get_platform(user_id)
-    return uid, bound_platform or "pf", season
+    resolved: Platform = "pf"
+    if bound_platform == "5e":
+        resolved = "5e"
+    elif bound_platform == "gf":
+        resolved = "gf"
+    return uid, resolved, season
 
 
 def _parse_s_value(text: str) -> str:
-    """提取 ``s<数字>`` 形式的赛季参数。"""
+    """提取 ``s<数字>`` 形式的赛季参数，返回数字部分。"""
     lowered = text.lower()
     if "s" not in lowered:
         return ""

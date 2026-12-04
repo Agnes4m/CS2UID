@@ -21,12 +21,14 @@
 ### 包管理 / 依赖
 - **强制使用 uv**(不要用 python3 / pip 直接操作)
 - `pyproject.toml` 使用 PEP 621 格式,不再使用 `[tool.poetry]`
-- Python 目标版本: **3.12+**(`pyproject.toml: requires-python = ">=3.12"`,与 gsuid-core 对齐)
-- 本地 gsuid-core 源:`[tool.uv.sources] gsuid-core = { path = "/home/jxhh/Apps/gsuid_core", editable = true }`
+- Python 目标版本: **3.11+**(`pyproject.toml: requires-python = ">=3.11"`,与 gsuid-core 的 `>=3.11,<4.0` 对齐;依赖安装器不校验该字段,写高版本会让 3.11 用户装不上)
+- **不要声明 `gsuid-core`**:PyPI 上没有这个包,声明后 `uv lock` 直接失败;核心的 `check_pyproject` 也会忽略它
+- **不要锁死核心基础依赖版本**(httpx/Pillow/sqlmodel/aiofiles/qrcode 一律写裸名),否则会和 core 的依赖区间冲突
+- **不要写 `[tool.uv.sources]` 指向本地路径**,别人装不上
 
 ### 代码风格 / Lint
 - **强制使用 ruff**(已替代 black/isort/flake8)
-- 配置在 `[tool.ruff]` 段:`line-length = 79`、`target-version = "py312"`
+- 配置在仓库根 `ruff.toml`:`line-length = 79`、`target-version = "py311"`
 - 启用的规则集:`E`/`W`/`F`/`I`/`B`/`UP`/`SIM`
 - pre-commit 钩子已配置 `ruff` + `ruff-format`,提交前会自动跑
 
@@ -97,8 +99,15 @@
 - 同 key 并发请求走 `utils/api/perf/coalescer.py:RequestCoalescer`
 
 ### 数据库
-- 所有平台迁移 SQL 放 `utils/database/migrations.sql`,由 `database/models.py` 加载
-- 不要直接在 `exec_list.append` 里写 `ALTER TABLE`
+- 迁移 SQL 放 `utils/database/migrations.py` 的 `MIGRATIONS` 元组,由 `register_migrations()` 追加到 `exec_list`
+- 不要用 `exec()` 执行 SQL 文件;列定义必须跨 SQLite/MySQL/PostgreSQL 通用(用 `VARCHAR` + 单引号默认值)
+- 表模型必须写 `__table_args__ = {"extend_existing": True}`,否则热重载会报 `Table ... is already defined`
+- 纯查询用 `@with_read_session`,写操作用 `@with_session`;写方法内不要做 HTTP / sleep
+
+### 推送 / 订阅
+- 定时提醒走 `gsuid_core.subscribe:gs_subscribe`,**不要遍历 `gss.active_bot` 硬推**
+- `task_name` 用带前缀的业务名(如 `CS2UID比赛提醒`),订阅状态存在核心 `Subscribe` 表,不要自己维护 JSON
+- 订阅类任务用 `scheduler.add_job(..., id=..., replace_existing=True)`;重排任务挂 `@on_core_start`,不要在模块导入期执行
 
 ## 常用命令
 ```bash
@@ -106,4 +115,5 @@ uv sync                  # 安装依赖
 uv run pytest tests/     # 跑测试
 uv run ruff check .      # lint
 uv run ruff format .     # format
+uv run basedpyright       # 类型检查
 ```

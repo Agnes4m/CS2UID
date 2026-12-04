@@ -3,9 +3,26 @@ from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
 from PIL import Image, ImageDraw
+from PIL.ImageDraw import ImageDraw as ImageDrawType
 
+from gsuid_core.logger import logger
+from gsuid_core.pool import to_thread
 from gsuid_core.utils.image.convert import convert_img
 
+from ..utils.api.models import (
+    EventCardDetailDTO,
+    EventCardRegion,
+    EventCsgoEventDTO,
+    EventListItemDTO,
+    EventMatchDetailResponse,
+    EventMatchDTO,
+    EventMatchStats,
+    EventMonthCardGroup,
+    EventPlayerAnalysisResponse,
+    EventTeamDTO,
+    MatchShareResponse,
+    TeamPlayerAnalysis,
+)
 from ..utils.csgo_font import (
     csgo_font_14,
     csgo_font_15,
@@ -43,6 +60,9 @@ tz_cn = timezone(timedelta(hours=8))
 _status_map = {1: "待定", 2: "即将开始", 3: "已结束"}
 _bo_map = {"bo1": "BO1", "bo3": "BO3", "bo5": "BO5", "def": "DEF"}
 
+_BG_PATH = TEXTURE / "bg" / "1.jpg"
+_FOOTER_PATH = TEXTURE / "base" / "footer.png"
+
 
 def _format_ts(ms: int) -> str:
     return (
@@ -60,11 +80,50 @@ def _format_dt(ms: int) -> str:
     )
 
 
-def _rounded_rect(draw: ImageDraw, xy: tuple, r: int, fill: tuple):
+def _team_name(team: EventTeamDTO | None) -> str:
+    """上游未公布对手时 team 为 null。"""
+    if team is None:
+        return ""
+    return team["name"] or ""
+
+
+def _team_logo(team: EventTeamDTO | None) -> str:
+    if team is None:
+        return ""
+    return team["logoBlack"] or team["logoWhite"] or ""
+
+
+def _event_name(event: EventCsgoEventDTO | None) -> str:
+    if event is None:
+        return "未知赛事"
+    return event["nameZh"] or "未知赛事"
+
+
+def _region_name(region: EventCardRegion | None) -> str:
+    if region is None:
+        return ""
+    return region["location"] or ""
+
+
+def _region_cn(region: EventCardRegion | None) -> str:
+    if region is None:
+        return ""
+    return region["locationCn"] or region["location"] or ""
+
+
+def _share_event_name(share: MatchShareResponse | None) -> str:
+    if share is None:
+        return ""
+    return share["result"]["eventName"] or ""
+
+
+def _rounded_rect(
+    draw: ImageDrawType,
+    xy: tuple[int, int, int, int],
+    r: int,
+    fill: tuple[int, ...],
+) -> None:
     draw.rounded_rectangle(xy, radius=r, fill=fill)
-
-
-_BG_PATH = TEXTURE / "bg" / "1.jpg"
 
 
 def _load_cover_bg(total_h: int) -> Image.Image:
@@ -80,28 +139,110 @@ def _load_cover_bg(total_h: int) -> Image.Image:
     return bg
 
 
+def _load_footer() -> Image.Image:
+    return Image.open(_FOOTER_PATH).resize((WIDTH, 50))
+
+
+def _encode_png(img: Image.Image) -> bytes:
+    buffer = BytesIO()
+    img.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+async def _download_logos(urls: list[str]) -> dict[str, Image.Image]:
+    """并发下载 logo,失败项跳过不阻断渲染。"""
+    unique = list(set(urls))
+    if not unique:
+        return {}
+    results = await asyncio.gather(
+        *[_download_img(url) for url in unique],
+        return_exceptions=True,
+    )
+    downloaded: dict[str, Image.Image] = {}
+    for url, item in zip(unique, results, strict=True):
+        if isinstance(item, Image.Image):
+            downloaded[url] = (
+                item.convert("RGBA") if item.mode != "RGBA" else item
+            )
+        elif isinstance(item, BaseException):
+            logger.warning(f"[CS2][赛事] logo 下载失败 {url}: {item}")
+    return downloaded
+
+
+def _resolve_date_str(query_date: str) -> str:
+    if not query_date:
+        return datetime.now(tz_cn).strftime("%m-%d")
+    parts = query_date.split("-")
+    if len(parts) >= 3:
+        return f"{parts[1]}-{parts[2]}"
+    return query_date[-5:]
+
+
+def _group_by_event(
+    dto_list: list[EventMatchDTO],
+) -> tuple[dict[str, list[EventMatchDTO]], list[str]]:
+    events: dict[str, list[EventMatchDTO]] = {}
+    logo_urls: list[str] = []
+    for m in dto_list:
+        events.setdefault(_event_name(m.get("csgoEventDTO")), []).append(m)
+        for team in (m.get("team1DTO"), m.get("team2DTO")):
+            logo = _team_logo(team)
+            if logo:
+                logo_urls.append(logo)
+    return events, logo_urls
+
+
+def _calendar_logo_urls(groups: list[EventMonthCardGroup]) -> list[str]:
+    logo_urls: list[str] = []
+    for group in groups:
+        for evt in group.get("eventCardDetails") or []:
+            logo_url = evt.get("logo") or ""
+            if logo_url:
+                logo_urls.append(logo_url)
+            for team in evt.get("teamDTOList") or []:
+                t_logo = _team_logo(team)
+                if t_logo:
+                    logo_urls.append(t_logo)
+    return logo_urls
+
+
+def _eventlist_logo_urls(dto_list: list[EventListItemDTO]) -> list[str]:
+    logo_urls: list[str] = []
+    for evt in dto_list:
+        url = evt.get("logo") or ""
+        if url:
+            logo_urls.append(url)
+    return logo_urls
+
+
 def _draw_match_card(
     img: Image.Image,
-    draw: ImageDraw,
-    m: dict,
+    draw: ImageDrawType,
+    m: EventMatchDTO,
     logos: dict[str, Image.Image],
     y: int,
-):
-    s1 = m["score1"] if m["score1"] is not None else "-"
-    s2 = m["score2"] if m["score2"] is not None else "-"
-    bo = _bo_map.get(m["bo"], m["bo"])
-    status = _status_map.get(m["status"], f"状态{m['status']}")
-    t1_name = m["team1DTO"]["name"]
-    t2_name = m["team2DTO"]["name"]
-    time_str = _format_ts(m["startTime"])
-    t1_logo_url = m["team1DTO"]["logoBlack"] or m["team1DTO"]["logoWhite"]
-    t2_logo_url = m["team2DTO"]["logoBlack"] or m["team2DTO"]["logoWhite"]
+) -> None:
+    score1 = m.get("score1")
+    score2 = m.get("score2")
+    s1 = "-" if score1 is None else str(score1)
+    s2 = "-" if score2 is None else str(score2)
+    bo_raw = m.get("bo") or ""
+    bo = _bo_map.get(bo_raw, bo_raw)
+    status_code = m.get("status")
+    status = _status_map.get(status_code, "未知状态")
+    team1 = m.get("team1DTO")
+    team2 = m.get("team2DTO")
+    t1_name = _team_name(team1)
+    t2_name = _team_name(team2)
+    time_str = _format_ts(m.get("startTime"))
+    t1_logo_url = _team_logo(team1)
+    t2_logo_url = _team_logo(team2)
 
-    is_finished = m["status"] == 3
-    is_live = m["status"] == 2
+    is_finished = status_code == 3
+    is_live = status_code == 2
     winner_id = m.get("winnerTeamId")
-    t1_win = bool(is_finished and winner_id and winner_id == m["team1Id"])
-    t2_win = bool(is_finished and winner_id and winner_id == m["team2Id"])
+    t1_win = bool(is_finished and winner_id and winner_id == m.get("team1Id"))
+    t2_win = bool(is_finished and winner_id and winner_id == m.get("team2Id"))
 
     cx = WIDTH // 2
 
@@ -137,7 +278,7 @@ def _draw_match_card(
     draw.text(
         (card_x + PADDING + 320, y + 10), bo, fill=TEXT_GRAY, font=csgo_font_20
     )
-    match_id = m.get("matchId", "")
+    match_id = m.get("matchId")
     if match_id:
         draw.text(
             (card_x + PADDING + 390, y + 10),
@@ -203,46 +344,16 @@ def _draw_match_card(
     )
 
 
-async def get_csgo_event_img(
-    dto_list: list, query_date: str = "", title: str = "CS2 今日赛事"
-) -> bytes:
-    if query_date:
-        parts = query_date.split("-")
-        if len(parts) >= 3:
-            date_str = f"{parts[1]}-{parts[2]}"
-        else:
-            date_str = query_date[-5:]
-    else:
-        date_str = datetime.now(tz_cn).strftime("%m-%d")
-
-    events: dict[str, list] = {}
-    for m in dto_list:
-        event_name = m["csgoEventDTO"]["nameZh"]
-        events.setdefault(event_name, []).append(m)
-
-    logo_urls: list[str] = []
-    for m in dto_list:
-        t1_logo = m["team1DTO"]["logoBlack"] or m["team1DTO"]["logoWhite"]
-        t2_logo = m["team2DTO"]["logoBlack"] or m["team2DTO"]["logoWhite"]
-        if t1_logo:
-            logo_urls.append(t1_logo)
-        if t2_logo:
-            logo_urls.append(t2_logo)
-    downloaded: dict[str, Image.Image] = {}
-    if logo_urls:
-        results = await asyncio.gather(
-            *[_download_img(url) for url in set(logo_urls)],
-            return_exceptions=True,
-        )
-        for url, img in zip(set(logo_urls), results, strict=True):
-            if isinstance(img, Image.Image):
-                downloaded[url] = (
-                    img.convert("RGBA") if img.mode != "RGBA" else img
-                )
-
+def _render_event_img(
+    events: dict[str, list[EventMatchDTO]],
+    match_count: int,
+    date_str: str,
+    title: str,
+    downloaded: dict[str, Image.Image],
+) -> Image.Image:
     SUB_H = 80
     total_h = TITLE_H + 20
-    for _, matches in events.items():
+    for matches in events.values():
         total_h += HEADER_H + 10
         total_h += len(matches) * (CARD_H + 8)
     total_h += SUB_H
@@ -258,7 +369,7 @@ async def get_csgo_event_img(
     draw.text((MARGIN, 30), title, fill=TEXT_WHITE, font=csgo_font_36)
     draw.text(
         (MARGIN, 75),
-        f"{date_str} 共 {len(dto_list)} 场对局",
+        f"{date_str} 共 {match_count} 场对局",
         fill=TEXT_GRAY,
         font=csgo_font_20,
     )
@@ -301,12 +412,24 @@ async def get_csgo_event_img(
         (MARGIN, y), "例：cs订阅赛程 12345", fill=TEXT_GRAY, font=csgo_font_18
     )
 
-    footer = Image.open(TEXTURE / "base" / "footer.png").resize((WIDTH, 50))
+    footer = _load_footer()
     img.paste(footer, (0, total_h - 55), footer)
+    return img
 
-    result = BytesIO()
-    img.save(result, format="PNG")
-    return await convert_img(result.getvalue())
+
+async def get_csgo_event_img(
+    dto_list: list[EventMatchDTO],
+    query_date: str = "",
+    title: str = "CS2 今日赛事",
+) -> str:
+    date_str = _resolve_date_str(query_date)
+    events, logo_urls = _group_by_event(dto_list)
+    downloaded = await _download_logos(logo_urls)
+    img = await to_thread(_render_event_img)(
+        events, len(dto_list), date_str, title, downloaded
+    )
+    png = await to_thread(_encode_png)(img)
+    return await convert_img(png)
 
 
 _EVENT_LOGO_SIZE = (50, 50)
@@ -314,31 +437,22 @@ _TEAM_LOGO_SM = (36, 36)
 _CAL_CARD_PAD = 16
 
 
-def _format_dt(ms: int) -> str:
-    return (
-        datetime.fromtimestamp(ms / 1000, tz_cn).strftime("%m-%d")
-        if ms
-        else "TBD"
-    )
-
-
 def _draw_event_card(
     img: Image.Image,
-    draw: ImageDraw,
-    evt: dict,
+    draw: ImageDrawType,
+    evt: EventCardDetailDTO,
     logos: dict[str, Image.Image],
     y: int,
 ) -> int:
-    name = evt.get("name", "未知")
+    name = evt.get("name") or "未知"
     level = evt.get("level") or ""
-    prize = evt.get("prize", "")
-    start = _format_dt(evt.get("startTime", 0))
-    end = _format_dt(evt.get("endTime", 0))
-    logo_url = evt.get("logo", "")
-    teams = evt.get("teamDTOList", [])
-    event_id = evt.get("eventId", "")
-    region = evt.get("region") or {}
-    location = region.get("location") or ""
+    prize = evt.get("prize") or ""
+    start = _format_dt(evt.get("startTime"))
+    end = _format_dt(evt.get("endTime"))
+    logo_url = evt.get("logo") or ""
+    teams = evt.get("teamDTOList") or []
+    event_id = evt.get("eventId")
+    location = _region_name(evt.get("region"))
 
     card_x = MARGIN
     card_w = WIDTH - 2 * MARGIN
@@ -435,7 +549,7 @@ def _draw_event_card(
         for i, team in enumerate(teams):
             tx = card_x + _CAL_CARD_PAD + (i % 4) * 210
             ty = team_y + (i // 4) * 46
-            t_logo_url = team.get("logoBlack") or team.get("logoWhite")
+            t_logo_url = _team_logo(team)
             if t_logo_url:
                 t_logo = logos.get(t_logo_url)
                 if t_logo:
@@ -451,7 +565,7 @@ def _draw_event_card(
                         fill=(255, 255, 255, 240),
                     )
                     img.paste(t_resized, (tx, ty), t_resized)
-            t_name = team.get("name", "")
+            t_name = team.get("name") or ""
             t_font = csgo_font_14 if len(t_name) > 12 else csgo_font_18
             draw.text(
                 (tx + _TEAM_LOGO_SM[0] + 6, ty + 6),
@@ -463,40 +577,20 @@ def _draw_event_card(
     return card_h + 8
 
 
-async def get_csgo_calendar_img(groups: list, start: str, end: str) -> bytes:
-    logo_urls: list[str] = []
-    for group in groups:
-        for evt in group.get("eventCardDetails", []):
-            logo_url = evt.get("logo", "")
-            if logo_url:
-                logo_urls.append(logo_url)
-            for team in evt.get("teamDTOList", []):
-                t_logo = team.get("logoBlack") or team.get("logoWhite")
-                if t_logo:
-                    logo_urls.append(t_logo)
-
-    downloaded: dict[str, Image.Image] = {}
-    if logo_urls:
-        results = await asyncio.gather(
-            *[_download_img(url) for url in set(logo_urls)],
-            return_exceptions=True,
-        )
-        for url, img_obj in zip(set(logo_urls), results, strict=True):
-            if isinstance(img_obj, Image.Image):
-                downloaded[url] = (
-                    img_obj.convert("RGBA")
-                    if img_obj.mode != "RGBA"
-                    else img_obj
-                )
-
+def _render_calendar_img(
+    groups: list[EventMonthCardGroup],
+    start: str,
+    end: str,
+    downloaded: dict[str, Image.Image],
+) -> Image.Image:
     total_h = TITLE_H + 20
     for group in groups:
-        details = group.get("eventCardDetails", [])
+        details = group.get("eventCardDetails") or []
         if not details:
             continue
         total_h += HEADER_H + 10
         for evt in details:
-            teams = evt.get("teamDTOList", [])
+            teams = evt.get("teamDTOList") or []
             team_lines = max(1, (len(teams) + 3) // 4) if teams else 0
             total_h += 120 + team_lines * 46 + 8
     FOOTER_H = 60
@@ -518,8 +612,8 @@ async def get_csgo_calendar_img(groups: list, start: str, end: str) -> bytes:
 
     y = TITLE_H
     for group in groups:
-        month = group.get("matchDate", "")
-        details = group.get("eventCardDetails", [])
+        month = group.get("matchDate") or ""
+        details = group.get("eventCardDetails") or []
         if not details:
             continue
 
@@ -547,12 +641,20 @@ async def get_csgo_calendar_img(groups: list, start: str, end: str) -> bytes:
             card_h = _draw_event_card(img, draw, evt, downloaded, y)
             y += card_h
 
-    footer = Image.open(TEXTURE / "base" / "footer.png").resize((WIDTH, 50))
+    footer = _load_footer()
     img.paste(footer, (0, total_h - 55), footer)
+    return img
 
-    result = BytesIO()
-    img.save(result, format="PNG")
-    return await convert_img(result.getvalue())
+
+async def get_csgo_calendar_img(
+    groups: list[EventMonthCardGroup],
+    start: str,
+    end: str,
+) -> str:
+    downloaded = await _download_logos(_calendar_logo_urls(groups))
+    img = await to_thread(_render_calendar_img)(groups, start, end, downloaded)
+    png = await to_thread(_encode_png)(img)
+    return await convert_img(png)
 
 
 _SUBTYPE_NAMES = {
@@ -570,30 +672,14 @@ _SUBTYPE_NAMES = {
 }
 
 
-async def get_csgo_eventlist_img(dto_list: list, label: str = "热门") -> bytes:
-    logo_urls = []
-    for evt in dto_list:
-        url = evt.get("logo", "")
-        if url:
-            logo_urls.append(url)
-
-    downloaded = {}
-    if logo_urls:
-        results = await asyncio.gather(
-            *[_download_img(url) for url in set(logo_urls)],
-            return_exceptions=True,
-        )
-        for url, img_obj in zip(set(logo_urls), results, strict=True):
-            if isinstance(img_obj, Image.Image):
-                downloaded[url] = (
-                    img_obj.convert("RGBA")
-                    if img_obj.mode != "RGBA"
-                    else img_obj
-                )
-
-    CARD_H = 100
+def _render_eventlist_img(
+    dto_list: list[EventListItemDTO],
+    label: str,
+    downloaded: dict[str, Image.Image],
+) -> Image.Image:
+    CARD_H_LIST = 100
     FOOTER_H = 60
-    total_h = TITLE_H + 20 + len(dto_list) * (CARD_H + 8) + FOOTER_H
+    total_h = TITLE_H + 20 + len(dto_list) * (CARD_H_LIST + 8) + FOOTER_H
 
     img = Image.new("RGBA", (WIDTH, total_h), BG_COLOR)
     draw = ImageDraw.Draw(img)
@@ -613,21 +699,23 @@ async def get_csgo_eventlist_img(dto_list: list, label: str = "热门") -> bytes
 
     y = TITLE_H
     for evt in dto_list:
-        name = evt.get("nameZh", evt.get("name", "未知"))
-        logo_url = evt.get("logo", "")
-        start = _format_dt(evt.get("startTime", 0))
-        end = _format_dt(evt.get("endTime", 0))
-        prize = evt.get("prize", "")
-        region = evt.get("regionDTO") or {}
-        location = region.get("locationCn") or region.get("location") or ""
-        hot = evt.get("hot", False)
-        evt_sub = evt.get("eventSubType", 0)
+        name = evt.get("nameZh") or evt.get("name") or "未知"
+        logo_url = evt.get("logo") or ""
+        start = _format_dt(evt.get("startTime"))
+        end = _format_dt(evt.get("endTime"))
+        prize = evt.get("prize") or ""
+        location = _region_cn(evt.get("regionDTO"))
+        hot = evt.get("hot")
+        evt_sub = evt.get("eventSubType")
 
         _rounded_rect(
-            draw, (MARGIN, y, WIDTH - MARGIN, y + CARD_H), CARD_RADIUS, CARD_BG
+            draw,
+            (MARGIN, y, WIDTH - MARGIN, y + CARD_H_LIST),
+            CARD_RADIUS,
+            CARD_BG,
         )
         draw.rounded_rectangle(
-            (MARGIN, y, WIDTH - MARGIN, y + CARD_H),
+            (MARGIN, y, WIDTH - MARGIN, y + CARD_H_LIST),
             radius=CARD_RADIUS,
             outline=CARD_BORDER,
             width=1,
@@ -683,67 +771,90 @@ async def get_csgo_eventlist_img(dto_list: list, label: str = "热门") -> bytes
                 (seg_x, iy), f"💰 {prize}", fill=TEXT_YELLOW, font=csgo_font_20
             )
 
-        y += CARD_H + 8
+        y += CARD_H_LIST + 8
 
-    footer = Image.open(TEXTURE / "base" / "footer.png").resize((WIDTH, 50))
+    footer = _load_footer()
     img.paste(footer, (0, total_h - 55), footer)
-
-    result = BytesIO()
-    img.save(result, format="PNG")
-    return await convert_img(result.getvalue())
+    return img
 
 
-def _rating_color(r: float) -> tuple:
+async def get_csgo_eventlist_img(
+    dto_list: list[EventListItemDTO],
+    label: str = "热门",
+) -> str:
+    downloaded = await _download_logos(_eventlist_logo_urls(dto_list))
+    img = await to_thread(_render_eventlist_img)(dto_list, label, downloaded)
+    png = await to_thread(_encode_png)(img)
+    return await convert_img(png)
+
+
+def _rating_color(r: float) -> tuple[int, int, int]:
     return TEXT_GREEN if r >= 1.0 else TEXT_RED
 
 
-async def get_csgo_match_analysis_img(
-    detail_resp: dict,
-    analysis_resp: dict,
-    share_resp: dict | None = None,
-) -> bytes:
-    match_data = detail_resp.get("result", {}).get("match", {})
-    team1 = match_data.get("team1DTO", {})
-    team2 = match_data.get("team2DTO", {})
-    s1 = (
-        match_data.get("score1")
-        if match_data.get("score1") is not None
-        else "-"
+def _draw_map_row(
+    draw: ImageDrawType,
+    map_name: str,
+    s1: int,
+    s2: int,
+    r1: float,
+    r2: float,
+    y: int,
+) -> None:
+    cx = WIDTH // 2
+    draw.rounded_rectangle(
+        (MARGIN, y, WIDTH - MARGIN, y + 32),
+        radius=6,
+        fill=(35, 38, 43),
     )
-    s2 = (
-        match_data.get("score2")
-        if match_data.get("score2") is not None
-        else "-"
+    draw.text(
+        (MARGIN + 12, y + 4), map_name, fill=TEXT_WHITE, font=csgo_font_20
     )
-    bo = _bo_map.get(match_data.get("bo", ""), match_data.get("bo", ""))
-    status = _status_map.get(match_data.get("status"), "未知")
-    t1_logo_url = team1.get("logoBlack") or team1.get("logoWhite")
-    t2_logo_url = team2.get("logoBlack") or team2.get("logoWhite")
-    stats_list = match_data.get("statsDTOList") or []
+    draw.text(
+        (MARGIN + 160, y + 4),
+        f"评分: {r1:.2f}",
+        fill=_rating_color(r1),
+        font=csgo_font_18,
+    )
+    draw.text(
+        (cx - 20, y + 4), f"{s1}:{s2}", fill=TEXT_YELLOW, font=csgo_font_20
+    )
+    draw.text(
+        (cx + 50, y + 4),
+        f"评分: {r2:.2f}",
+        fill=_rating_color(r2),
+        font=csgo_font_18,
+    )
 
-    logo_urls = [u for u in [t1_logo_url, t2_logo_url] if u]
-    downloaded = {}
-    if logo_urls:
-        results = await asyncio.gather(
-            *[_download_img(u) for u in set(logo_urls)],
-            return_exceptions=True,
-        )
-        for url, img_obj in zip(set(logo_urls), results, strict=True):
-            if isinstance(img_obj, Image.Image):
-                downloaded[url] = (
-                    img_obj.convert("RGBA")
-                    if img_obj.mode != "RGBA"
-                    else img_obj
-                )
+
+def _render_analysis_img(
+    match_data: EventMatchDTO,
+    analysis_data: list[TeamPlayerAnalysis],
+    downloaded: dict[str, Image.Image],
+    share_event: str,
+) -> Image.Image:
+    team1 = match_data.get("team1DTO")
+    team2 = match_data.get("team2DTO")
+    score1 = match_data.get("score1")
+    score2 = match_data.get("score2")
+    s1 = "-" if score1 is None else str(score1)
+    s2 = "-" if score2 is None else str(score2)
+    bo_raw = match_data.get("bo") or ""
+    bo = _bo_map.get(bo_raw, bo_raw)
+    status_code = match_data.get("status")
+    status = _status_map.get(status_code, "未知状态")
+    t1_logo_url = _team_logo(team1)
+    t2_logo_url = _team_logo(team2)
+    stats_list: list[EventMatchStats] = match_data.get("statsDTOList") or []
 
     summary_stats = [
-        s for s in stats_list if s.get("mapDTO", {}).get("nameEn") == "all"
+        s for s in stats_list if (s.get("mapDTO") or {}).get("nameEn") == "all"
     ]
     map_stats = [
-        s for s in stats_list if s.get("mapDTO", {}).get("nameEn") != "all"
+        s for s in stats_list if (s.get("mapDTO") or {}).get("nameEn") != "all"
     ]
     n_maps = len(map_stats)
-    is_upcoming = match_data.get("status") == 2
+    is_upcoming = status_code == 2
     MAP_ROW = 36
     PLAYER_ROW = 32
     TABLE_H = 28
@@ -756,16 +867,15 @@ async def get_csgo_match_analysis_img(
         + 20
         + TABLE_H
     )
-    analysis_data = analysis_resp.get("result", [])
     for team in analysis_data:
         total_h += (
-            TABLE_H + len(team.get("playerStatsList", [])) * PLAYER_ROW + 10
+            TABLE_H + len(team.get("playerStatsList") or []) * PLAYER_ROW + 10
         )
     total_h += 120
     if not is_upcoming and summary_stats:
         s0 = summary_stats[0]
-        t1_count = len(s0.get("team1PlayerStatsDTOList", []))
-        t2_count = len(s0.get("team2PlayerStatsDTOList", []))
+        t1_count = len(s0.get("team1PlayerStatsDTOList") or [])
+        t2_count = len(s0.get("team2PlayerStatsDTOList") or [])
         if t1_count + t2_count > 0:
             total_h += (t1_count + t2_count) * PLAYER_ROW + TABLE_H * 2 + 40
 
@@ -774,25 +884,16 @@ async def get_csgo_match_analysis_img(
     bg_img = _load_cover_bg(total_h)
     img.paste(bg_img, (0, 0), bg_img)
 
-    event_title = (
-        match_data.get("csgoEventDTO", {}).get("nameZh")
-        or (
-            share_resp.get("result", {}).get("eventName")
-            if share_resp
-            else None
-        )
-        or ""
-    )
-    t1_name = team1.get("name", "")
-    t2_name = team2.get("name", "")
+    event_title = _event_name(match_data.get("csgoEventDTO")) or share_event
+    t1_name = _team_name(team1)
+    t2_name = _team_name(team2)
     y = 12
     if event_title:
         draw.text((MARGIN, y), event_title, fill=TEXT_WHITE, font=csgo_font_20)
         y += 28
     support_map = match_data.get("teamSupportRateMap") or {}
     ls = 40
-    for logo_url, t in [(t1_logo_url, team1), (t2_logo_url, team2)]:
-        tname = t.get("name", "")
+    for logo_url, tname in ((t1_logo_url, t1_name), (t2_logo_url, t2_name)):
         if logo_url:
             ev_logo = downloaded.get(logo_url)
             if ev_logo:
@@ -832,8 +933,8 @@ async def get_csgo_match_analysis_img(
     draw.text((cx - 20, 60), bo, fill=TEXT_GRAY, font=csgo_font_20)
     draw.text((cx - 20, 80), status, fill=TEXT_GRAY, font=csgo_font_20)
     if support_map:
-        t1_id = str(match_data.get("team1Id", ""))
-        t2_id = str(match_data.get("team2Id", ""))
+        t1_id = str(match_data.get("team1Id"))
+        t2_id = str(match_data.get("team2Id"))
         s1_pct = support_map.get(t1_id, 50)
         s2_pct = support_map.get(t2_id, 50)
         bar_w = 260
@@ -883,8 +984,8 @@ async def get_csgo_match_analysis_img(
         draw.text(
             (cx - 30, bar_y + 16), "支持率", fill=TEXT_GRAY, font=csgo_font_15
         )
-    match_time_str = _format_ts(match_data.get("startTime", 0))
-    id_text = f"🆔 {match_data.get('matchId', '')}"
+    match_time_str = _format_ts(match_data.get("startTime"))
+    id_text = f"🆔 {match_data.get('matchId')}"
     time_text = f"⏰ {match_time_str}"
     id_w = draw.textbbox((0, 0), id_text, font=csgo_font_18)[2]
     time_w = draw.textbbox((0, 0), time_text, font=csgo_font_18)[2]
@@ -907,24 +1008,25 @@ async def get_csgo_match_analysis_img(
         _draw_map_row(
             draw,
             "总览",
-            s.get("score1"),
-            s.get("score2"),
-            s.get("team1rating", 0),
-            s.get("team2rating", 0),
+            s.get("score1") or 0,
+            s.get("score2") or 0,
+            s.get("team1rating") or 0.0,
+            s.get("team2rating") or 0.0,
             y,
         )
         y += MAP_ROW
     _cn = ["一", "二", "三", "四", "五"]
     for idx, ms in enumerate(map_stats, 1):
-        mdto = ms.get("mapDTO", {})
-        mname = mdto.get("nameZh", mdto.get("nameEn", ""))
+        map_dto = ms.get("mapDTO") or {}
+        mname = map_dto.get("nameZh") or map_dto.get("nameEn") or ""
+        label = _cn[idx - 1] if idx <= len(_cn) else str(idx)
         _draw_map_row(
             draw,
-            f"图{_cn[idx - 1]}：{mname}",
-            ms.get("score1"),
-            ms.get("score2"),
-            ms.get("team1rating", 0),
-            ms.get("team2rating", 0),
+            f"图{label}：{mname}",
+            ms.get("score1") or 0,
+            ms.get("score2") or 0,
+            ms.get("team1rating") or 0.0,
+            ms.get("team2rating") or 0.0,
             y,
         )
         y += MAP_ROW
@@ -932,17 +1034,13 @@ async def get_csgo_match_analysis_img(
     y += 10
     if not is_upcoming and summary_stats:
         s = summary_stats[0]
-        for team_idx, team_key in enumerate(
-            ["team1PlayerStatsDTOList", "team2PlayerStatsDTOList"]
-        ):
-            players = s.get(team_key, [])
+        team_rows = (
+            (t1_name, s.get("team1PlayerStatsDTOList") or []),
+            (t2_name, s.get("team2PlayerStatsDTOList") or []),
+        )
+        for tname, players in team_rows:
             if not players:
                 continue
-            tname = (
-                team1.get("name", "")
-                if team_idx == 0
-                else team2.get("name", "")
-            )
             _rounded_rect(
                 draw,
                 (MARGIN, y, WIDTH - MARGIN, y + TABLE_H),
@@ -972,14 +1070,14 @@ async def get_csgo_match_analysis_img(
                 )
             y += TABLE_H + 2
             for p in players:
-                pdto = p.get("playerDTO", {})
-                pname = pdto.get("name", "")
-                k = p.get("kills", 0)
-                d = p.get("deaths", 0)
-                a = p.get("assists", 0)
-                adr = p.get("adr", 0) or 0
-                hs = p.get("hskills", 0)
-                rt = p.get("rating", 0) or 0
+                player = p.get("playerDTO") or {}
+                pname = player.get("name") or ""
+                k = p.get("kills") or 0
+                d = p.get("deaths") or 0
+                a = p.get("assists") or 0
+                adr = p.get("adr") or 0.0
+                hs = p.get("hskills") or 0
+                rt = p.get("rating") or 0.0
                 draw.rounded_rectangle(
                     (MARGIN + 2, y, WIDTH - MARGIN - 2, y + PLAYER_ROW),
                     radius=4,
@@ -1018,10 +1116,8 @@ async def get_csgo_match_analysis_img(
                 y += PLAYER_ROW
             y += 10
     for team_idx, team in enumerate(analysis_data):
-        players = team.get("playerStatsList", [])
-        tname = (
-            team1.get("name", "") if team_idx == 0 else team2.get("name", "")
-        )
+        players = team.get("playerStatsList") or []
+        tname = t1_name if team_idx == 0 else t2_name
         _rounded_rect(
             draw,
             (MARGIN, y, WIDTH - MARGIN, y + TABLE_H),
@@ -1054,7 +1150,11 @@ async def get_csgo_match_analysis_img(
         y += TABLE_H + 2
 
         for p in players:
-            r = p.get("rating", 0) or 0
+            kast = p.get("kast") or ""
+            kpr = p.get("kpr") or 0.0
+            dpr = p.get("dpr") or 0.0
+            adr = p.get("adr") or 0.0
+            r = p.get("rating") or 0.0
             draw.rounded_rectangle(
                 (MARGIN + 2, y, WIDTH - MARGIN - 2, y + PLAYER_ROW),
                 radius=4,
@@ -1062,31 +1162,31 @@ async def get_csgo_match_analysis_img(
             )
             draw.text(
                 (MARGIN + 10, y + 4),
-                p.get("name", ""),
+                p.get("name") or "",
                 fill=TEXT_WHITE,
                 font=csgo_font_18,
             )
             draw.text(
                 (MARGIN + 220, y + 4),
-                str(p.get("kast", "")),
+                str(kast),
                 fill=TEXT_GRAY,
                 font=csgo_font_18,
             )
             draw.text(
                 (MARGIN + 300, y + 4),
-                f"{p.get('kpr', 0):.2f}",
+                f"{kpr:.2f}",
                 fill=TEXT_GRAY,
                 font=csgo_font_18,
             )
             draw.text(
                 (MARGIN + 370, y + 4),
-                f"{p.get('dpr', 0):.2f}",
+                f"{dpr:.2f}",
                 fill=TEXT_GRAY,
                 font=csgo_font_18,
             )
             draw.text(
                 (MARGIN + 440, y + 4),
-                f"{p.get('adr', 0):.1f}",
+                f"{adr:.1f}",
                 fill=TEXT_GRAY,
                 font=csgo_font_18,
             )
@@ -1099,43 +1199,29 @@ async def get_csgo_match_analysis_img(
             y += PLAYER_ROW
         y += 30
 
-    footer = Image.open(TEXTURE / "base" / "footer.png").resize((WIDTH, 50))
+    footer = _load_footer()
     img.paste(footer, (0, total_h - 55), footer)
-    result = BytesIO()
-    img.save(result, format="PNG")
-    return await convert_img(result.getvalue())
+    return img
 
 
-def _draw_map_row(
-    draw: ImageDraw,
-    map_name: str,
-    s1,
-    s2,
-    r1,
-    r2,
-    y: int,
-):
-    cx = WIDTH // 2
-    draw.rounded_rectangle(
-        (MARGIN, y, WIDTH - MARGIN, y + 32),
-        radius=6,
-        fill=(35, 38, 43),
+async def get_csgo_match_analysis_img(
+    detail_resp: EventMatchDetailResponse,
+    analysis_resp: EventPlayerAnalysisResponse,
+    share_resp: MatchShareResponse | None = None,
+) -> str:
+    match_data: EventMatchDTO = detail_resp["result"]["match"]
+    analysis_data: list[TeamPlayerAnalysis] = analysis_resp.get("result") or []
+    logo_urls = [
+        u
+        for u in [
+            _team_logo(match_data.get("team1DTO")),
+            _team_logo(match_data.get("team2DTO")),
+        ]
+        if u
+    ]
+    downloaded = await _download_logos(logo_urls)
+    img = await to_thread(_render_analysis_img)(
+        match_data, analysis_data, downloaded, _share_event_name(share_resp)
     )
-    draw.text(
-        (MARGIN + 12, y + 4), map_name, fill=TEXT_WHITE, font=csgo_font_20
-    )
-    draw.text(
-        (MARGIN + 160, y + 4),
-        f"评分: {r1:.2f}",
-        fill=_rating_color(r1),
-        font=csgo_font_18,
-    )
-    draw.text(
-        (cx - 20, y + 4), f"{s1}:{s2}", fill=TEXT_YELLOW, font=csgo_font_20
-    )
-    draw.text(
-        (cx + 50, y + 4),
-        f"评分: {r2:.2f}",
-        fill=_rating_color(r2),
-        font=csgo_font_18,
-    )
+    png = await to_thread(_encode_png)(img)
+    return await convert_img(png)

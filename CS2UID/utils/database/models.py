@@ -1,17 +1,23 @@
-from pathlib import Path
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import Field, and_, col, select, update
 
-from sqlmodel import Field
-
-from gsuid_core.utils.database.base_models import Bind, User, with_session
+from gsuid_core.utils.database.base_models import (
+    Bind,
+    User,
+    with_read_session,
+    with_session,
+)
 from gsuid_core.webconsole.mount_app import GsAdminModel, PageSchema, site
 
-# 数据库迁移集中管理
-_MIGRATIONS_FILE = Path(__file__).parent / "migrations.py"
-if _MIGRATIONS_FILE.is_file():
-    exec(_MIGRATIONS_FILE.read_text(encoding="utf-8"))
+from .migrations import register_migrations
+
+register_migrations()
 
 
 class CS2Bind(Bind, table=True):
+    __table_args__ = {"extend_existing": True}
+
     uid: str | None = Field(default=None, title="CS2UID")
     platform: str = Field(default="pf", title="平台")
     domain: str = Field(default="", title="5e域名")
@@ -20,42 +26,50 @@ class CS2Bind(Bind, table=True):
     @with_session
     async def switch_paltform(
         cls,
-        session,
+        session: AsyncSession,
         user_id: str,
-        bot_id,
+        bot_id: str,
         platform: str,
     ) -> int:
-        """更改paltform的参数值"""
-
-        data = await cls.update_data(user_id, bot_id, platform=platform)
-        return data
+        """切换用户绑定的平台，返回被更新的行数。"""
+        stmt = update(cls).where(
+            and_(col(cls.user_id) == user_id, col(cls.bot_id) == bot_id)
+        )
+        result = await session.execute(stmt.values(platform=platform))
+        return result.rowcount if isinstance(result, CursorResult) else 0
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_platform(
         cls,
-        session,
+        session: AsyncSession,
         user_id: str,
-    ):
-        """获取paltform的参数值"""
-        data = await cls.select_data(user_id)
-
-        return data.platform if data else None
+    ) -> str | None:
+        """查询用户绑定的平台，未绑定时返回 None。"""
+        result = await session.execute(
+            select(cls).where(col(cls.user_id) == user_id)
+        )
+        row = result.scalars().first()
+        return row.platform if row is not None else None
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_domain(
         cls,
-        session,
+        session: AsyncSession,
         user_id: str,
-    ):
-        """获取domain的参数值"""
-        data = await cls.select_data(user_id)
-
-        return data.domain if data else None
+    ) -> str | None:
+        """查询用户绑定的 5e 域名，未绑定时返回 None。"""
+        result = await session.execute(
+            select(cls).where(col(cls.user_id) == user_id)
+        )
+        row = result.scalars().first()
+        return row.domain if row is not None else None
 
 
 class CS2User(User, table=True):
+    __table_args__ = {"extend_existing": True}
+
     uid: str | None = Field(default=None, title="CS2UID")
 
 
@@ -65,7 +79,7 @@ class CS2Bindadmin(GsAdminModel):
     page_schema = PageSchema(
         label="CS2绑定管理",
         icon="fa fa-users",
-    )  # type: ignore
+    )
 
     # 配置管理模型
     model = CS2Bind
@@ -77,7 +91,7 @@ class CS2Useradmin(GsAdminModel):
     page_schema = PageSchema(
         label="CS2用户管理",
         icon="fa fa-users",
-    )  # type: ignore
+    )
 
     # 配置管理模型
     model = CS2User

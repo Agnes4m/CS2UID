@@ -1,6 +1,6 @@
 import re
 
-map_dict = {
+map_dict: dict[str, list[str]] = {
     "dust2": [
         "沙2",
         "炙热沙城2",
@@ -14,13 +14,23 @@ map_dict = {
     "anubis": ["阿努比斯"],
 }
 
-tag_list_1 = [
+tag_list_1: list[str] = [
     "A",
     "B",
 ]
-tag_list_2 = ["大", "小", "1", "2", "门", "点", "包点", "死点", "狙位", "通"]
-
-tag_lists = [
+tag_list_2: list[str] = [
+    "大",
+    "小",
+    "1",
+    "2",
+    "门",
+    "点",
+    "包点",
+    "死点",
+    "狙位",
+    "通",
+]
+tag_lists: list[str] = [
     "匪口",
     "匪家",
     "警家",
@@ -78,7 +88,7 @@ tag_lists = [
     "B2窗户",
     "jungle",
 ]
-items = [
+items: list[str] = [
     "烟",
     "隔断烟",
     "快烟",
@@ -94,8 +104,8 @@ items = [
 ]
 
 
-async def build_map_pattern():
-    # 将所有地图的别名转义并合并成一个大的选择组
+async def build_map_pattern() -> re.Pattern[str]:
+    """把所有地图别名转义后合并成一个匹配组。"""
     escaped_aliases = [
         f"(?:{re.escape(alias)})"
         for aliases in map_dict.values()
@@ -104,7 +114,8 @@ async def build_map_pattern():
     return re.compile(f"^({'|'.join(escaped_aliases)})", re.IGNORECASE)
 
 
-async def find_map_key(alias: str):
+async def find_map_key(alias: str) -> str:
+    """返回地图内部名, 认不出时原样返回别名。"""
     alias_lower = alias.lower()
     for map_name, aliases in map_dict.items():
         if alias_lower in [a.lower() for a in aliases]:
@@ -112,8 +123,8 @@ async def find_map_key(alias: str):
     return alias
 
 
-async def find_possible_items(text):
-    # 物品的匹配返回
+async def find_possible_items(text: str) -> list[str]:
+    """从剩余文本里推断可能包含的道具, 结果按 items 的固定顺序返回。"""
     if "快烟" in text:
         return ["快烟"]
 
@@ -133,18 +144,14 @@ async def find_possible_items(text):
         ):
             possible_items.append(item)
 
-    return list(set(possible_items))
+    return possible_items
 
 
-def custom_sort_key(filename):
+def custom_sort_key(filename: str) -> tuple[str, int]:
+    """按 "前缀_序号" 排序, 序号不是数字时排在数字之后。"""
     index = filename.rfind("_")
     if index != -1 and index < len(filename) - 1:
         digit_char = filename[index + 1]
-        try:
-            num = int(digit_char)
-        except ValueError:
-            return filename
-        else:
-            return (filename[:index], num)
-    else:
-        return (filename, 0)
+        if digit_char.isdigit():
+            return (filename[:index], int(digit_char))
+    return (filename, 0)

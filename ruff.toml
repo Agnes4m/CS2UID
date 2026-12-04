@@ -1,0 +1,25 @@
+line-length = 79
+target-version = "py311"
+extend-exclude = [
+    "test/test/py",
+    "img",
+    "CS2UID/texture2d",
+]
+
+[lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+    "SIM", # flake8-simplify
+]
+ignore = [
+    "E501",  # line-too-long (依赖 ruff format)
+    "B008",  # function call in default argument (FastAPI / pydantic 场景)
+]
+
+[lint.isort]
+known-first-party = ["CS2UID", "gsuid_core"]

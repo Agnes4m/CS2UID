@@ -2,13 +2,18 @@
 
 import asyncio
 import base64
+import binascii
 import json
 import uuid
 from dataclasses import dataclass
+from typing import TypedDict
+
+import httpx
 
 from gsuid_core.logger import logger
 
 from .perf.pool import get_pool
+from .safe_log import token_fingerprint
 
 API_BASE = "https://www.5eplay.com"
 QR_APPLY_URL = f"{API_BASE}/api/user/scan_code_login_qr_code"
@@ -18,6 +23,11 @@ MY_V2_URL = "https://app.5eplay.com/api/app/my_v2"
 
 POLL_INTERVAL = 2
 MAX_POLL_COUNT = 30
+
+# 扫码状态
+POLL_STATUS_TIMEOUT = 0
+POLL_STATUS_SCANNED = 2
+POLL_STATUS_NO_KEY = -1
 
 
 _HEADERS = {
@@ -45,7 +55,21 @@ class QRCodeResult:
 @dataclass
 class PollResult:
     status: int
-    """0=未扫码 2=已扫码成功"""
+    """0=未扫码/超时 2=已扫码成功 -1=key 不存在"""
+
+    @property
+    def success(self) -> bool:
+        """是否已扫码成功。"""
+        return self.status == POLL_STATUS_SCANNED
+
+    @property
+    def message(self) -> str:
+        """给用户看的提示文案。"""
+        if self.status == POLL_STATUS_SCANNED:
+            return "扫码成功"
+        if self.status == POLL_STATUS_NO_KEY:
+            return "key 不存在，请先申请二维码"
+        return "扫码超时，请重新操作"
 
 
 @dataclass
@@ -56,21 +80,93 @@ class LoginResult:
     """5E JWT token，确认登录后可用"""
 
 
-def _decode_jwt_payload(token: str) -> dict:
+class MyV2User(TypedDict):
+    """5E 用户信息（昵称与域名都不进日志）。"""
+
+    domain: str
+    username: str
+
+
+class MyV2Result(TypedDict):
+    """my_v2 接口响应。"""
+
+    success: bool
+    data: MyV2User
+
+
+def _as_dict(value: object) -> dict[str, object] | None:
+    """把上游 JSON 收敛成字典，形状不对返回 None。"""
+    if not isinstance(value, dict):
+        return None
+    return {str(key): item for key, item in value.items()}
+
+
+def _require_dict(value: object, context: str) -> dict[str, object]:
+    """把上游 JSON 收敛成字典，形状不对直接报错。"""
+    data = _as_dict(value)
+    if data is None:
+        raise ValueError(f"{context} 响应格式异常")
+    return data
+
+
+def _require_str(data: dict[str, object], key: str, context: str) -> str:
+    """取上游字符串字段，缺失或类型不对直接报错。"""
+    if key not in data:
+        raise ValueError(f"{context} 响应缺少 {key} 字段")
+    value = data[key]
+    if not isinstance(value, str):
+        raise ValueError(f"{context} 响应 {key} 字段类型异常")
+    return value
+
+
+def _require_int(data: dict[str, object], key: str, context: str) -> int:
+    """取上游整数字段，缺失或类型不对直接报错。"""
+    if key not in data:
+        raise ValueError(f"{context} 响应缺少 {key} 字段")
+    value = data[key]
+    if not isinstance(value, int):
+        raise ValueError(f"{context} 响应 {key} 字段类型异常")
+    return value
+
+
+def _decode_jwt_payload(token: str) -> dict[str, object]:
     """从JWT payload中提取完整内容 (不验签)。"""
-    try:
-        payload_b64 = token.split(".")[1]
-        padding = 4 - len(payload_b64) % 4
-        if padding != 4:
-            payload_b64 += "=" * padding
-        return json.loads(base64.b64decode(payload_b64))
-    except Exception:
+    parts = token.split(".")
+    if len(parts) < 2:
         return {}
+    payload_b64 = parts[1]
+    padding = 4 - len(payload_b64) % 4
+    if padding != 4:
+        payload_b64 += "=" * padding
+    try:
+        raw = base64.b64decode(payload_b64)
+    except (binascii.Error, ValueError):
+        return {}
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {}
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    data = _as_dict(payload)
+    if data is None:
+        return {}
+    return data
 
 
 def _decode_jwt_uid(token: str) -> str:
     """从JWT payload中提取 uid (不验签)。"""
-    return str(_decode_jwt_payload(token).get("uid", ""))
+    payload = _decode_jwt_payload(token)
+    if "uid" not in payload:
+        return ""
+    uid = payload["uid"]
+    if isinstance(uid, str):
+        return uid
+    if isinstance(uid, int):
+        return str(uid)
+    return ""
 
 
 class CS25ELogin:
@@ -87,17 +183,28 @@ class CS25ELogin:
             data={"unique_id": self._unique_id},
             headers=_HEADERS,
         )
-        data = resp.json()
-        result = data["data"]
-        self._key = result["key"]
-        b64 = result["qr_code"].split("base64,")[1]
-        img_bytes = base64.b64decode(b64)
-        logger.info(f"[CS2][5E] 申请二维码成功, key: {self._key[:8]}...")
+        root = _require_dict(resp.json(), "5E 申请二维码")
+        if "data" not in root:
+            raise ValueError("5E 申请二维码响应缺少 data 字段")
+        result = _require_dict(root["data"], "5E 申请二维码.data")
+        self._key = _require_str(result, "key", "5E 申请二维码.data")
+        qr_code = _require_str(result, "qr_code", "5E 申请二维码.data")
+        if "base64," not in qr_code:
+            raise ValueError("5E 申请二维码.qr_code 缺少 base64 前缀")
+        b64 = qr_code.split("base64,", 1)[1]
+        try:
+            img_bytes = base64.b64decode(b64)
+        except (binascii.Error, ValueError) as e:
+            raise ValueError("5E 二维码 base64 解码失败") from e
+        logger.info(
+            "[CS2][5E] 申请二维码成功, key 指纹: "
+            f"{token_fingerprint(self._key)}"
+        )
         return QRCodeResult(key=self._key, qr_code_bytes=img_bytes)
 
     async def check_qr_status(self) -> int:
         if not self._key:
-            return -1
+            return POLL_STATUS_NO_KEY
         pool = get_pool()
         resp = await pool.request(
             "POST",
@@ -105,23 +212,24 @@ class CS25ELogin:
             data={"key": self._key},
             headers=_HEADERS,
         )
-        data = resp.json()
-        status: int = data["data"]["status"]
-        return status
+        root = _require_dict(resp.json(), "5E 扫码状态")
+        if "data" not in root:
+            raise ValueError("5E 扫码状态响应缺少 data 字段")
+        result = _require_dict(root["data"], "5E 扫码状态.data")
+        return _require_int(result, "status", "5E 扫码状态.data")
 
-    async def wait_for_scan(self) -> LoginResult:
+    async def wait_for_scan(self) -> PollResult:
+        """轮询扫码状态。"""
         for i in range(MAX_POLL_COUNT):
             status = await self.check_qr_status()
-            if status == 2:
+            if status == POLL_STATUS_SCANNED:
                 logger.info("[CS2][5E] 扫码成功")
-                return LoginResult(success=True, message="扫码成功")
-            if status == -1:
-                return LoginResult(
-                    success=False, message="key 不存在，请先申请二维码"
-                )
+                return PollResult(status=POLL_STATUS_SCANNED)
+            if status == POLL_STATUS_NO_KEY:
+                return PollResult(status=POLL_STATUS_NO_KEY)
             logger.debug(f"[CS2][5E] 等待扫码... [{i + 1}/{MAX_POLL_COUNT}]")
             await asyncio.sleep(POLL_INTERVAL)
-        return LoginResult(success=False, message="扫码超时，请重新操作")
+        return PollResult(status=POLL_STATUS_TIMEOUT)
 
     async def confirm_login(self) -> LoginResult:
         """扫码后调 `/api/user/login` 换取正式 token。"""
@@ -138,23 +246,34 @@ class CS25ELogin:
                 },
                 headers=_HEADERS,
             )
-            body = resp.json()
-            if body.get("success"):
-                token: str = body["data"]["token"]
-                logger.info("[CS2][5E] 登录确认成功")
-                return LoginResult(
-                    success=True,
-                    message="登录成功",
-                    token=token,
-                )
-            return LoginResult(
-                success=False,
-                message=body.get("message", "登录确认失败"),
-            )
-        except Exception as e:
-            return LoginResult(success=False, message=f"登录确认异常: {e}")
+        except httpx.HTTPError as e:
+            logger.warning(f"[CS2][5E] 登录确认网络异常: {e}")
+            return LoginResult(success=False, message="登录确认失败，请重试")
 
-    async def get_user_info(self, token: str) -> dict:
+        body = _require_dict(resp.json(), "5E 登录确认")
+        if "success" in body and body["success"] is True:
+            if "data" not in body:
+                raise ValueError("5E 登录确认响应缺少 data 字段")
+            data = _require_dict(body["data"], "5E 登录确认.data")
+            token = _require_str(data, "token", "5E 登录确认.data")
+            logger.info(
+                "[CS2][5E] 登录确认成功, token 指纹: "
+                f"{token_fingerprint(token)}"
+            )
+            return LoginResult(
+                success=True,
+                message="登录成功",
+                token=token,
+            )
+
+        message = "登录确认失败"
+        if "message" in body:
+            raw_message = body["message"]
+            if isinstance(raw_message, str):
+                message = raw_message
+        return LoginResult(success=False, message=message)
+
+    async def get_user_info(self, token: str) -> MyV2Result:
         """登录后用 token 换取用户信息 (含 domain)。"""
         pool = get_pool()
         resp = await pool.request(
@@ -162,17 +281,43 @@ class CS25ELogin:
             url=MY_V2_URL,
             headers={**_5E_APP_HEADER, "token": token},
         )
-        data = resp.json()
-        user = data.get("data", {}).get("user", {}) if data.get("data") else {}
-        domain = user.get("domain", "")
-        username = user.get("username", "")
-        logger.info(f"[CS2][5E] my_v2 成功, user={username} domain={domain}")
-        return data
+        body = _require_dict(resp.json(), "5E my_v2")
+
+        success = True
+        if "success" in body and isinstance(body["success"], bool):
+            success = body["success"]
+
+        user_info = MyV2User(domain="", username="")
+        if "data" in body:
+            data = _as_dict(body["data"])
+            if data is not None and "user" in data:
+                user = _as_dict(data["user"])
+                if user is not None:
+                    if "domain" in user:
+                        raw_domain = user["domain"]
+                        if isinstance(raw_domain, str):
+                            user_info["domain"] = raw_domain
+                    if "username" in user:
+                        raw_username = user["username"]
+                        if isinstance(raw_username, str):
+                            user_info["username"] = raw_username
+
+        logger.debug(
+            "[CS2][5E] my_v2 返回, domain 指纹: "
+            f"{token_fingerprint(user_info['domain'])}, "
+            f"username 指纹: {token_fingerprint(user_info['username'])}"
+        )
+        return MyV2Result(success=success, data=user_info)
 
     async def login_by_qr(self) -> tuple[QRCodeResult, LoginResult]:
         qr = await self.apply_qr()
-        result = await self.wait_for_scan()
-        if not result.success:
-            return qr, result
-        result = await self.confirm_login()
-        return qr, result
+        poll = await self.wait_for_scan()
+        if poll.status == POLL_STATUS_NO_KEY:
+            return qr, LoginResult(
+                success=False, message="key 不存在，请先申请二维码"
+            )
+        if poll.status != POLL_STATUS_SCANNED:
+            return qr, LoginResult(
+                success=False, message="扫码超时，请重新操作"
+            )
+        return qr, await self.confirm_login()

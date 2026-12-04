@@ -4,6 +4,7 @@ import pytest
 
 from CS2UID.utils.error_reply import (
     CK_HINT,
+    SEND_FAILED_HINT,
     SK_HINT,
     UID_HINT,
     error_dict,
@@ -48,6 +49,12 @@ def test_get_error_accepts_string():
     assert "404" in msg
 
 
+def test_get_error_non_numeric_string():
+    """非数字错误码不应抛异常。"""
+    msg = get_error("oops")
+    assert "oops" in msg
+
+
 def test_not_msg_and_not_player():
     assert isinstance(not_msg, str) and not_msg
     assert isinstance(not_player, str) and not_player
@@ -61,11 +68,11 @@ def test_error_dict_codes_match_documented():
 @pytest.mark.asyncio
 async def test_try_send_passes_through():
     class FakeBot:
-        def __init__(self):
-            self.sent = []
+        def __init__(self) -> None:
+            self.sent: list[str | bytes] = []
 
-        async def send(self, msg):
-            self.sent.append(msg)
+        async def send(self, message: str | bytes) -> None:
+            self.sent.append(message)
 
     bot = FakeBot()
     await try_send(bot, "hello")
@@ -73,10 +80,17 @@ async def test_try_send_passes_through():
 
 
 @pytest.mark.asyncio
-async def test_try_send_swallows_exception():
+async def test_try_send_degrades_on_failure():
+    """发送失败时降级成一条文案, 不把异常抛给指令处理链。"""
+
     class FailingBot:
-        async def send(self, msg):
+        def __init__(self) -> None:
+            self.sent: list[str | bytes] = []
+
+        async def send(self, message: str | bytes) -> None:
+            self.sent.append(message)
             raise RuntimeError("network down")
 
     bot = FailingBot()
     await try_send(bot, "hi")
+    assert bot.sent == ["hi", SEND_FAILED_HINT]

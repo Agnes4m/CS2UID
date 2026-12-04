@@ -2,8 +2,9 @@
 
 import random
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any
+from typing import TypedDict
 
 from gsuid_core.logger import logger
 
@@ -25,18 +26,28 @@ class CachedToken:
         return time.time() > self.expires_at
 
 
+class TokenCacheStats(TypedDict):
+    """Token缓存统计"""
+
+    total: int
+    expired: int
+    valid: int
+    maxsize: int
+
+
 class TokenManager:
     """
     Token管理器 - 内存缓存 + 数据库双层访问
     避免每次API请求都查数据库
     """
 
-    # Token缓存
-    _cache: dict[str, CachedToken] = {}
+    # Token缓存 (LRU, 有上限)
+    _cache: OrderedDict[str, CachedToken] = OrderedDict()
 
     # 缓存配置
     CACHE_TTL = 3600  # 缓存有效期1小时
     TOKEN_EXPIRY_BUFFER = 300  # 提前5分钟过期
+    MAXSIZE = 1000  # 缓存条目上限，超出按 LRU 淘汰
 
     # 平台标识
     PLATFORM_PF = "pf"
@@ -46,6 +57,13 @@ class TokenManager:
     def _make_cache_key(cls, uid: str, platform: str) -> str:
         """生成缓存key"""
         return f"{platform}:{uid}"
+
+    @classmethod
+    def _evict_overflow(cls) -> None:
+        """超出上限时按 LRU 淘汰最久未用的条目。"""
+        while len(cls._cache) > cls.MAXSIZE:
+            cls._cache.popitem(last=False)
+            logger.debug("[CS2][TokenCache] LRU 淘汰一条缓存")
 
     @classmethod
     async def get_token(
@@ -62,10 +80,12 @@ class TokenManager:
         cache_key = cls._make_cache_key(uid, platform)
 
         # 1. 检查缓存
-        cached = cls._cache.get(cache_key)
-        if cached is not None and not cached.is_expired():
-            logger.debug(f"[CS2][TokenCache] 命中缓存 uid={uid[:4]}***")
-            return cached.token
+        if cache_key in cls._cache:
+            cached = cls._cache[cache_key]
+            if not cached.is_expired():
+                cls._cache.move_to_end(cache_key)
+                logger.debug(f"[CS2][TokenCache] 命中缓存 uid={uid[:4]}***")
+                return cached.token
 
         # 2. 缓存未命中，查数据库
         logger.debug(
@@ -87,6 +107,8 @@ class TokenManager:
                 platform=platform,
                 expires_at=time.time() + cls.CACHE_TTL,
             )
+            cls._cache.move_to_end(cache_key)
+            cls._evict_overflow()
             logger.debug(f"[CS2][TokenCache] 已缓存 uid={uid[:4]}***")
 
         return token
@@ -148,7 +170,7 @@ class TokenManager:
         logger.info(f"[CS2][TokenCache] 已清空 {count} 条缓存")
 
     @classmethod
-    def get_cache_stats(cls) -> dict[str, Any]:
+    def get_cache_stats(cls) -> TokenCacheStats:
         """获取缓存统计信息"""
         total = len(cls._cache)
         expired = sum(1 for t in cls._cache.values() if t.is_expired())
@@ -156,6 +178,7 @@ class TokenManager:
             "total": total,
             "expired": expired,
             "valid": total - expired,
+            "maxsize": cls.MAXSIZE,
         }
 
 

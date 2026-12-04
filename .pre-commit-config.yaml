@@ -23,4 +23,3 @@ repos:
     rev: 0.12.23
     hooks:
       - id: uv-lock
-      - id: uv-export

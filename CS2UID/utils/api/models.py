@@ -1,4 +1,17 @@
-from typing import Any, TypedDict
+from __future__ import annotations
+
+from typing import NotRequired, TypeAlias, TypedDict
+
+JsonValue: TypeAlias = (
+    str
+    | int
+    | float
+    | bool
+    | None
+    | list["JsonValue"]
+    | dict[str, "JsonValue"]
+)
+"""上游返回的结构未知的 JSON 值"""
 
 
 class UsrInfo(TypedDict):
@@ -237,7 +250,7 @@ class UserDetailData(TypedDict):
     historyRws: list[float]
     historyDates: list[str]
     """"2024-06-14 21:21:49"""
-    titles: list
+    titles: list[JsonValue]
     shot: float
     victory: float
     breach: float
@@ -461,13 +474,13 @@ class UserHomedetailData(TypedDict):
     hotWeapons: list[UserhomeWeapon]
     historyRatings: list[float]
     historyRanks: list[int]
-    historyComprehensiveScores: list
+    historyComprehensiveScores: list[float]
     historyRws: list[float]
     historyDates: list[str]
     """2024-06-13 21:10:39"""
     refreshed: bool
     entryKillAvg: float
-    matchList: list
+    matchList: list[Match]
     nickName: str
     """姓名"""
     avatar: str
@@ -873,7 +886,62 @@ class EventTeamDTO(TypedDict):
     talkId: int | None
     isSupportTeam: int
     dataMapStatistics: str | None
-    playerDTOList: list[Any]
+    playerDTOList: list[EventMatchPlayer] | None
+
+
+class EventMapBPDTO(TypedDict):
+    """单张地图的战队对阵信息"""
+
+    mapId: int
+    teamId: int
+    teamLogo: str
+    teamName: str
+    mapName: str
+    mapUrl: str
+    type: int
+
+
+class EventSingleMatchDataDTO(TypedDict):
+    """单图比分数据"""
+
+    homeTeamName: str
+    homeTeamLogo: str
+    homeTeamId: int
+    awayTeamName: str
+    awayTeamLogo: str
+    awayTeamId: int
+    homeWinIcon: str
+    awayWinIcon: str
+    boxNum: int
+    mapId: int
+    scores: str
+
+
+class EventLiveRoomInfo(TypedDict):
+    """直播房间信息"""
+
+    roomId: str
+    platform: int
+
+
+class EventPerformancePlayer(TypedDict):
+    """选手在本场的表现数据"""
+
+    playerId: int
+    name: str
+    img: str
+    scoreList: NotRequired[list[int]]
+    firstKillsList: NotRequired[list[int]]
+    awpKillsList: NotRequired[list[int]]
+
+
+class EventPerformanceStats(TypedDict):
+    """本场选手表现汇总"""
+
+    matchId: int
+    statsId: int
+    team1List: list[EventPerformancePlayer]
+    team2List: list[EventPerformancePlayer]
 
 
 class EventCsgoEventDTO(TypedDict):
@@ -885,16 +953,16 @@ class EventCsgoEventDTO(TypedDict):
     startTime: int
     endTime: int
     prize: str
-    regionDTO: Any
-    teamNumber: Any
+    regionDTO: EventCardRegion | None
+    teamNumber: int | None
     publishType: int
-    scheduledTime: Any
+    scheduledTime: int | None
     weight: int
-    publishTime: Any
+    publishTime: int | None
     status: int
-    teamDTOList: Any
+    teamDTOList: list[EventTeamDTO] | None
     type: int
-    topic: Any
+    topic: int | None
     nameZh: str
     eventType: int
     hot: bool
@@ -905,7 +973,7 @@ class EventCsgoEventDTO(TypedDict):
     liveType: int
     description: str | None
     level: str | None
-    prizeList: list[Any]
+    prizeList: list[JsonValue]
 
 
 class EventMatchDTO(TypedDict):
@@ -915,10 +983,10 @@ class EventMatchDTO(TypedDict):
     eventId: int
     startTime: int
     team1Id: int
-    namiTeam1Id: Any
+    namiTeam1Id: int | None
     team1DTO: EventTeamDTO
     team2Id: int
-    namiTeam2Id: Any
+    namiTeam2Id: int | None
     team2DTO: EventTeamDTO
     score1: int | None
     score2: int | None
@@ -927,32 +995,33 @@ class EventMatchDTO(TypedDict):
     winnerTeamId: int | None
     matchType: int
     status: int
-    statsDTOList: Any
+    statsDTOList: list[EventMatchStats] | None
     csgoEventDTO: EventCsgoEventDTO
-    matchDetailDTO: Any
-    mapBPDTOS: Any
-    singleMatchDataDTOS: Any
-    subscribeStatus: Any
-    roomId: Any
-    platform: Any
-    liveRoomInfo: dict[str, Any]
-    liveRoomInfoList: list[Any]
-    stageId: Any
+    matchDetailDTO: JsonValue | None
+    mapBPDTOS: list[EventMapBPDTO] | None
+    singleMatchDataDTOS: list[EventSingleMatchDataDTO] | None
+    subscribeStatus: int | None
+    roomId: str | None
+    platform: int | None
+    liveRoomInfo: dict[str, int]
+    liveRoomInfoList: list[EventLiveRoomInfo]
+    stageId: int | None
+    stageName: str | None
     newsId: int
-    matchIdList: Any
-    completedStatus: Any
+    matchIdList: list[int] | None
+    completedStatus: int | None
     hasPredict: bool
-    performanceStatsList: Any
-    description: Any
+    performanceStatsList: list[EventPerformanceStats] | None
+    description: str | None
     endTime: int | None
-    venue: Any
+    venue: JsonValue | None
     teamSupportRateMap: dict[str, int]
 
 
 class EventMatchResponse(TypedDict):
     dtoList: list[EventMatchDTO]
     itemCount: int
-    csgoEventDTO: Any
+    csgoEventDTO: EventCsgoEventDTO | None
 
 
 class EventMatchResult(TypedDict):
@@ -972,6 +1041,15 @@ class EventCardRegion(TypedDict):
     image: str | None
 
 
+class EventInfoDTO(TypedDict):
+    """关联赛事的简要信息"""
+
+    eventId: int
+    name: str
+    thumbnail: str
+    logo: str
+
+
 class EventCardDetailDTO(TypedDict):
     eventId: int
     name: str
@@ -984,8 +1062,8 @@ class EventCardDetailDTO(TypedDict):
     level: str | None
     logo: str
     teamDTOList: list[EventTeamDTO]
-    sourceEventInfoList: list[Any]
-    targetEventInfoList: list[Any]
+    sourceEventInfoList: list[EventInfoDTO]
+    targetEventInfoList: list[EventInfoDTO]
 
 
 class EventMonthCardGroup(TypedDict):
@@ -1115,7 +1193,7 @@ class EventMatchStats(TypedDict):
 
 
 class EventMatchDetailItem(TypedDict):
-    match: dict  # wraps match detail
+    match: EventMatchDTO  # wraps match detail
 
 
 class EventMatchDetailResponse(TypedDict):
@@ -1132,7 +1210,7 @@ class PlayerAnalysisStats(TypedDict):
     kpr: float
     dpr: float
     adr: float
-    impact: Any
+    impact: float | None
     rating: float
 
 

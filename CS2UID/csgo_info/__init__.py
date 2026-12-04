@@ -1,15 +1,24 @@
 import json
 import re
 from datetime import datetime, timedelta, timezone
-from typing import cast
+from typing import TypeGuard
 
 from gsuid_core.bot import Bot
 from gsuid_core.data_store import get_res_path
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.pool import to_thread
 from gsuid_core.sv import SV
 
-from ..utils.api.models import UserMatchRequest
+from ..utils.api.models import (
+    EventListItemDTO,
+    EventListResponse,
+    EventMatchDetailResponse,
+    EventMatchDTO,
+    EventMatchListResponse,
+    EventTeamDTO,
+    UserMatchRequest,
+)
 from ..utils.cache import load_json_cached
 from ..utils.csgo_api import pf_api
 from ..utils.error_reply import UID_HINT, get_error, try_send
@@ -33,7 +42,7 @@ csgo_user_info = SV("CS2用户信息查询")
 
 @csgo_user_info.on_command(("查询"), block=True)
 async def send_csgo_info_msg(bot: Bot, ev: Event):
-    logger.info(ev)
+    logger.debug(f"[CS2] 查询 uid={ev.user_id}")
     uid, platform, s = await resolve_uid_and_platform(
         bot,
         ev,
@@ -44,15 +53,16 @@ async def send_csgo_info_msg(bot: Bot, ev: Event):
     if uid is None or platform is None:
         return await try_send(bot, UID_HINT)
 
-    logger.info(f"[CS2]当前平台是：{platform}")
+    season = s or ""
+    logger.debug(f"[CS2] 当前平台是：{platform}")
 
     if platform == "gf":
         await try_send(bot, await get_csgohome_info_img(uid))
     elif platform == "pf":
-        await try_send(bot, await get_csgo_info_img(uid, s))
+        await try_send(bot, await get_csgo_info_img(uid, season))
     else:
-        logger.info(f"[CS2][5E]正在查询uid: {uid}")
-        await try_send(bot, await get_csgo_5einfo_img(uid, s))
+        logger.debug(f"[CS2][5E] 正在查询 uid: {uid}")
+        await try_send(bot, await get_csgo_5einfo_img(uid, season))
 
 
 @csgo_user_info.on_command(("库存", "仓库", "饰品"), block=True)
@@ -110,34 +120,54 @@ async def send_csgo_match_msg(bot: Bot, ev: Event):
         return
 
     detail_path = get_res_path("CS2UID") / "match" / ev.user_id / "match.json"
-    cached = load_json_cached(
+    cached = await to_thread(load_json_cached)(
         detail_path, platform="pf", uid=ev.user_id, method="match_list"
     )
     if cached is None:
         return await try_send(
             bot, "没有对局缓存，请使用指令 cs对局记录 生成数据"
         )
-    match_detail = cast(UserMatchRequest, cached)
+    if not _is_user_match_request(cached):
+        logger.error("[CS2] 对局缓存结构异常")
+        return await try_send(
+            bot, "对局缓存异常，请使用指令 cs对局记录 重新生成数据"
+        )
 
-    try:
-        match_list = match_detail["data"]["matchList"]
-        if match_list is None or len(match_list) < int(index):
-            return await try_send(bot, "比赛记录不完整或不存在。")
+    match_list = cached["data"]["matchList"]
+    idx = int(index) - 1
+    if idx < 0 or idx >= len(match_list):
+        return await try_send(bot, "比赛记录不完整或不存在。")
 
-        match_id = match_list[int(index) - 1]["matchId"]
-        match_detail_out = await get_csgo_match_detail_img(match_id)
-        await try_send(bot, match_detail_out)
-    except (KeyError, IndexError) as e:
-        logger.error(f"无法获取比赛 ID: {e}")
-        await try_send(bot, "获取比赛详情时出错。")
+    match_id = match_list[idx]["matchId"]
+    match_detail_out = await get_csgo_match_detail_img(match_id)
+    await try_send(bot, match_detail_out)
+
+
+def _is_user_match_request(cached: object) -> TypeGuard[UserMatchRequest]:
+    """校验对局缓存结构"""
+    if not isinstance(cached, dict):
+        return False
+    if "data" not in cached:
+        return False
+    data = cached["data"]
+    if not isinstance(data, dict):
+        return False
+    if "matchList" not in data:
+        return False
+    match_list = data["matchList"]
+    if not isinstance(match_list, list):
+        return False
+    return all(isinstance(item, dict) for item in match_list)
 
 
 def determine_match_type(text: str) -> int:
     from ..utils.csgo_config import get_match_types
 
     match_types = get_match_types()
-    matched_key = next((key for key in match_types if key in text), None)
-    return match_types.get(matched_key, -1) if matched_key is not None else -1
+    for key, value in match_types.items():
+        if key in text:
+            return value
+    return -1
 
 
 @csgo_user_info.on_command(("对局详情"), block=True)
@@ -151,17 +181,21 @@ async def send_csgo_match_detail_msg(bot: Bot, ev: Event):
         index = resp.text
     idx = int(index) - 1
     detail_path = get_res_path("CS2UID") / "match" / ev.user_id / "match.json"
-    cached = load_json_cached(
+    cached = await to_thread(load_json_cached)(
         detail_path, platform="pf", uid=ev.user_id, method="match_list"
     )
     if cached is None:
         return await try_send(
             bot, "没有对局缓存，请使用指令 cs对局记录 生成数据"
         )
-    match_detail = cast(UserMatchRequest, cached)
+    if not _is_user_match_request(cached):
+        logger.error("[CS2] 对局缓存结构异常")
+        return await try_send(
+            bot, "对局缓存异常，请使用指令 cs对局记录 重新生成数据"
+        )
 
-    match_list = match_detail["data"]["matchList"]
-    if match_list is None or idx >= len(match_list):
+    match_list = cached["data"]["matchList"]
+    if idx < 0 or idx >= len(match_list):
         return await try_send(bot, "比赛记录不完整或不存在。")
 
     match_id = match_list[idx]["matchId"]
@@ -175,10 +209,10 @@ async def send_csgo_search(bot: Bot, ev: Event):
 
     if "5e" in name.lower():
         name = name.replace("5e", "").strip()
-        logger.info(f"[cs][5e] 正在搜索 {name}")
+        logger.debug(f"[cs][5e] 正在搜索 {name}")
         response = await get_search_players5e(name)
     else:
-        logger.info(f"[cs][完美] 正在搜索 {name}")
+        logger.debug(f"[cs][完美] 正在搜索 {name}")
         response = await get_search_players(name)
 
     await try_send(bot, response)
@@ -234,8 +268,11 @@ _DEFAULT_TEAM_ALIAS: dict[str, list[str]] = {
     "sinisters": ["邪恶"],
 }
 
+_team_alias_cache: dict[str, list[str]] = {}
+
 
 def _load_team_aliases() -> dict[str, list[str]]:
+    """读取战队别名词库, 同步文件 IO 需经 to_thread 调用"""
     if not _TEAM_ALIAS_PATH.exists():
         _TEAM_ALIAS_PATH.write_text(
             json.dumps(_DEFAULT_TEAM_ALIAS, ensure_ascii=False, indent=2),
@@ -245,19 +282,26 @@ def _load_team_aliases() -> dict[str, list[str]]:
     try:
         data = json.loads(_TEAM_ALIAS_PATH.read_text(encoding="utf-8"))
         return {k: [str(i) for i in v] for k, v in data.items()}
-    except (json.JSONDecodeError, KeyError, TypeError):
+    except (json.JSONDecodeError, KeyError, TypeError) as e:
+        logger.error(f"[CS2] 战队别名文件解析失败，使用默认词库: {e}")
         return dict(_DEFAULT_TEAM_ALIAS)
 
 
-_TEAM_ALIAS = _load_team_aliases()
+async def _get_team_alias() -> dict[str, list[str]]:
+    """懒加载战队别名, 首次读盘放在线程池"""
+    if not _team_alias_cache:
+        _team_alias_cache.update(await to_thread(_load_team_aliases)())
+    return _team_alias_cache
 
 
-def _match_team(query: str, team_name: str) -> bool:
+def _match_team(
+    query: str, team_name: str, aliases: dict[str, list[str]]
+) -> bool:
     q = query.lower().strip()
     tn = team_name.lower().strip()
     if q in tn:
         return True
-    for eng_name, cn_list in _TEAM_ALIAS.items():
+    for eng_name, cn_list in aliases.items():
         if (
             tn in eng_name or eng_name in tn or q in eng_name or eng_name in q
         ) and (
@@ -271,6 +315,67 @@ def _match_team(query: str, team_name: str) -> bool:
 def _clean_text(text: str) -> str:
     text = re.sub(r"@\S+\s*", "", text)
     return text.strip()
+
+
+def _dto_team_name(team: EventTeamDTO | None) -> str:
+    """取战队名, 数据缺失时返回空串"""
+    if team is None:
+        return ""
+    return team["name"]
+
+
+def _dto_team1(dto: EventMatchDTO) -> str:
+    """取对局主队名, 缺失时留痕并返回空串"""
+    if "team1DTO" not in dto:
+        logger.error("[CS2] 对局缺少主队信息")
+        return ""
+    return _dto_team_name(dto["team1DTO"])
+
+
+def _dto_team2(dto: EventMatchDTO) -> str:
+    """取对局客队名, 缺失时留痕并返回空串"""
+    if "team2DTO" not in dto:
+        logger.error("[CS2] 对局缺少客队信息")
+        return ""
+    return _dto_team_name(dto["team2DTO"])
+
+
+def _match_dto_list(
+    resp: EventMatchListResponse,
+) -> list[EventMatchDTO] | None:
+    """取赛程对局列表, 接口结构异常时返回 None"""
+    if "result" not in resp:
+        return None
+    result = resp["result"]
+    if "matchResponse" not in result:
+        return None
+    match_response = result["matchResponse"]
+    if "dtoList" not in match_response:
+        return None
+    return match_response["dtoList"]
+
+
+def _event_dto_list(resp: EventListResponse) -> list[EventListItemDTO] | None:
+    """取赛事列表, 接口结构异常时返回 None"""
+    if "result" not in resp:
+        return None
+    result = resp["result"]
+    if "eventResponse" not in result:
+        return None
+    event_response = result["eventResponse"]
+    if "dtoList" not in event_response:
+        return None
+    return event_response["dtoList"]
+
+
+def _match_detail(resp: EventMatchDetailResponse) -> EventMatchDTO | None:
+    """取对局详情, 接口结构异常时返回 None"""
+    if "result" not in resp:
+        return None
+    result = resp["result"]
+    if "match" not in result:
+        return None
+    return result["match"]
 
 
 @sv_event_match.on_command(("赛程",), block=True)
@@ -305,18 +410,22 @@ async def send_event_schedule_msg(bot: Bot, ev: Event):
             year = datetime.now(tz_cn).year
             try:
                 dt = datetime(year, month, day, tzinfo=tz_cn)
-                team_part = _RE_DATE.sub("", text).strip()
-                date_str = dt.strftime("%Y-%m-%d 00:00:00")
             except ValueError:
-                pass
+                logger.error(f"[CS2] 非法日期: {month}月{day}日")
+                return await try_send(
+                    bot, f"日期无效：{year}年{month}月{day}日不存在"
+                )
+            team_part = _RE_DATE.sub("", text).strip()
+            date_str = dt.strftime("%Y-%m-%d 00:00:00")
 
     if date_str and not team_part:
         resp = await pf_api.get_event_match_list(date_str)
         if isinstance(resp, int):
             return await try_send(bot, get_error(resp))
-        dto_list = (
-            resp.get("result", {}).get("matchResponse", {}).get("dtoList", [])
-        )
+        dto_list = _match_dto_list(resp)
+        if dto_list is None:
+            logger.error("[CS2] 赛程接口返回结构异常")
+            return await try_send(bot, "接口返回异常，请稍后再试")
         if not dto_list:
             return await try_send(bot, f"{date_str[:10]} 暂无赛事对局")
         img = await get_csgo_event_img(dto_list, date_str[:10])
@@ -333,22 +442,26 @@ async def send_event_schedule_msg(bot: Bot, ev: Event):
                 (now - timedelta(days=i)).strftime("%Y-%m-%d 00:00:00")
             )
 
-    all_matches = []
-    seen_ids = set()
+    aliases = await _get_team_alias()
+    all_matches: list[EventMatchDTO] = []
+    seen_ids: set[int] = set()
     for day in day_list:
         resp = await pf_api.get_event_match_list(day)
         if isinstance(resp, int):
             continue
-        dto_list = (
-            resp.get("result", {}).get("matchResponse", {}).get("dtoList", [])
-        )
+        dto_list = _match_dto_list(resp)
+        if dto_list is None:
+            logger.error("[CS2] 赛程接口返回结构异常")
+            continue
         for m in dto_list:
-            mid = m.get("matchId")
+            mid = m["matchId"]
             if mid in seen_ids:
                 continue
-            t1 = (m.get("team1DTO") or {}).get("name", "")
-            t2 = (m.get("team2DTO") or {}).get("name", "")
-            if _match_team(team_lower, t1) or _match_team(team_lower, t2):
+            t1 = _dto_team1(m)
+            t2 = _dto_team2(m)
+            if _match_team(team_lower, t1, aliases) or _match_team(
+                team_lower, t2, aliases
+            ):
                 seen_ids.add(mid)
                 all_matches.append(m)
 
@@ -380,18 +493,19 @@ async def subscribe_match(bot: Bot, ev: Event):
     resp = await pf_api.get_event_match_detail(match_id)
     if isinstance(resp, int):
         return await try_send(bot, f"未找到比赛 {match_id}")
-    match_data: dict = resp.get("result", {}).get("match", {})
-    if not match_data.get("startTime"):
+    match_data = _match_detail(resp)
+    if match_data is None:
+        logger.error("[CS2] 对局详情接口返回结构异常")
+        return await try_send(bot, "接口返回异常，请稍后再试")
+    if not match_data["startTime"]:
         return await try_send(bot, "该比赛无开始时间，无法设置提醒")
-    t1 = (match_data.get("team1DTO") or {}).get("name", "?")
-    t2 = (match_data.get("team2DTO") or {}).get("name", "?")
+    t1 = _dto_team1(match_data)
+    t2 = _dto_team2(match_data)
     start_time = match_data["startTime"]
     now_ms = int(datetime.now(tz_cn).timestamp() * 1000)
-    if match_data.get("status") == 3 or start_time < now_ms:
+    if match_data["status"] == 3 or start_time < now_ms:
         return await try_send(bot, f"{t1} vs {t2} 比赛已结束或已开始")
-    msg = await add_reminder(
-        match_id, ev.user_id, ev.bot_id, t1, t2, start_time
-    )
+    msg = await add_reminder(ev, match_id, t1, t2, start_time)
     await try_send(bot, msg)
 
 
@@ -400,14 +514,12 @@ async def unsubscribe_match(bot: Bot, ev: Event):
     text = _clean_text(ev.text)
     if not text.isdigit():
         return await try_send(bot, "请提供比赛ID，如：cs取消订阅赛程 12345")
-    msg = await remove_reminder(int(text), ev.user_id)
+    msg = await remove_reminder(ev, int(text))
     await try_send(bot, msg)
 
 
 sv_event_calendar = SV("CS2赛事日历")
 
-
-_S_LEVELS = frozenset({"Major", "T1"})
 
 _EVENT_SUB_KEYS: dict[str, int] = {
     "major": 4,
@@ -435,7 +547,7 @@ async def send_event_calendar_msg(bot: Bot, ev: Event):
     text_lower = text.lower()
 
     if text_lower in _EVENT_SUB_KEYS or not text:
-        sub_type = _EVENT_SUB_KEYS.get(text_lower, 5)
+        sub_type = _EVENT_SUB_KEYS[text_lower] if text else 5
         label = text if text else "热门"
         page_size = int(majs_config.get_config("EventPageSize").data)
         resp = await pf_api.get_event_list(
@@ -444,13 +556,13 @@ async def send_event_calendar_msg(bot: Bot, ev: Event):
         )
         if isinstance(resp, int):
             return await try_send(bot, get_error(resp))
-        dto_list = (
-            resp.get("result", {}).get("eventResponse", {}).get("dtoList", [])
-        )
+        dto_list = _event_dto_list(resp)
+        if dto_list is None:
+            logger.error("[CS2] 赛事列表接口返回结构异常")
+            return await try_send(bot, "接口返回异常，请稍后再试")
         if sub_type == 99:
-            dto_list = [
-                evt for evt in dto_list if evt.get("level") in _S_LEVELS
-            ]
+            # 列表接口不再下发 level, 用 important 标记 S 级赛事
+            dto_list = [evt for evt in dto_list if evt["important"]]
             label = "S级"
         if not dto_list:
             return await try_send(bot, f"暂无{label}赛事")
@@ -458,22 +570,23 @@ async def send_event_calendar_msg(bot: Bot, ev: Event):
         return await try_send(bot, img)
 
     now = datetime.now(tz_cn)
-    all_matches = []
-    seen_ids = set()
+    all_matches: list[EventMatchDTO] = []
+    seen_ids: set[int] = set()
     for i in range(5):
         day = (now - timedelta(days=i)).strftime("%Y-%m-%d 00:00:00")
         resp = await pf_api.get_event_match_list(day)
         if isinstance(resp, int):
             continue
-        dto_list = (
-            resp.get("result", {}).get("matchResponse", {}).get("dtoList", [])
-        )
+        dto_list = _match_dto_list(resp)
+        if dto_list is None:
+            logger.error("[CS2] 赛程接口返回结构异常")
+            continue
         for m in dto_list:
-            mid = m.get("matchId")
+            mid = m["matchId"]
             if mid in seen_ids:
                 continue
-            t1 = (m.get("team1DTO") or {}).get("name", "").lower()
-            t2 = (m.get("team2DTO") or {}).get("name", "").lower()
+            t1 = _dto_team1(m).lower()
+            t2 = _dto_team2(m).lower()
             if text_lower in t1 or text_lower in t2:
                 seen_ids.add(mid)
                 all_matches.append(m)

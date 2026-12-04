@@ -1,116 +1,193 @@
-"""比赛开始提醒 — 定时任务管理。"""
+"""比赛开始提醒 — 订阅式定时推送。
 
-import contextlib
+提醒状态持久化在核心 Subscribe 表（经 gs_subscribe 读写），
+推送统一走 Subscribe.send()，不直接遍历 gss.active_bot 硬推。
+"""
+
 import json
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import Any
+from typing import Literal, TypedDict
 
 from gsuid_core.aps import scheduler
-from gsuid_core.data_store import get_res_path
-from gsuid_core.gss import gss
 from gsuid_core.logger import logger
+from gsuid_core.models import Event
+from gsuid_core.server import on_core_start
+from gsuid_core.subscribe import gs_subscribe
+from gsuid_core.utils.database.models import Subscribe
 
-from ..utils.api.request import PerfectWorldApi
-
-_API = PerfectWorldApi()
-
-_REMIND_FILE = get_res_path(["CS2UID"]) / "reminders.json"
+TASK_NAME = "CS2UID比赛提醒"
+_SUBSCRIBE_TYPE = "single"
 _TZ_CN = timezone(timedelta(hours=8))
-
 _JOB_PREFIX = "cs_remind_"
 
 
-def _reminders_path() -> Path:
-    p = _REMIND_FILE.resolve()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    return p
+class ReminderPayload(TypedDict):
+    """订阅行 extra_data 里保存的提醒元信息。"""
 
-
-def _load() -> list[dict[str, Any]]:
-    p = _reminders_path()
-    if not p.exists():
-        return []
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-
-
-def _save(reminders: list[dict[str, Any]]) -> None:
-    p = _reminders_path()
-    p.write_text(
-        json.dumps(reminders, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    match_id: int
+    match_time: int
+    team1: str
+    team2: str
+    user_type: str
 
 
 def _job_id(match_id: int, user_id: str) -> str:
     return f"{_JOB_PREFIX}{match_id}_{user_id}"
 
 
-async def add_reminder(
+def _notify_at(match_time: int) -> datetime:
+    """提醒时间 = 比赛开始前 10 分钟。"""
+    return datetime.fromtimestamp(match_time / 1000, tz=_TZ_CN) - timedelta(
+        minutes=10
+    )
+
+
+def _notice_text(team1: str, team2: str, match_id: int) -> str:
+    return f"⏰ 比赛即将开始！\n{team1} vs {team2}\n比赛ID: {match_id}"
+
+
+def _user_type(
+    value: str,
+) -> Literal["group", "direct", "channel", "sub_channel"]:
+    """把订阅行里的 user_type 收窄成 Event 需要的字面量。"""
+    if value == "group":
+        return "group"
+    if value == "channel":
+        return "channel"
+    if value == "sub_channel":
+        return "sub_channel"
+    return "direct"
+
+
+def _row_event(row: Subscribe) -> Event:
+    """用订阅行还原一个 Event，供删除订阅使用。"""
+    return Event(
+        bot_id=row.bot_id,
+        user_id=row.user_id,
+        bot_self_id=row.bot_self_id,
+        user_type=_user_type(row.user_type),
+        group_id=row.group_id,
+        msg_id=row.msg_id or "",
+        WS_BOT_ID=row.WS_BOT_ID,
+    )
+
+
+def _parse_payload(raw: str) -> ReminderPayload | None:
+    """校验并解析订阅行里的提醒元信息。"""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.warning("[CS2][提醒] 提醒元信息解析失败，已跳过")
+        return None
+    if not isinstance(data, dict):
+        return None
+    match_id = data.get("match_id")
+    match_time = data.get("match_time")
+    team1 = data.get("team1")
+    team2 = data.get("team2")
+    user_type = data.get("user_type")
+    if not isinstance(match_id, int) or not isinstance(match_time, int):
+        return None
+    if not isinstance(team1, str) or not isinstance(team2, str):
+        return None
+    if not isinstance(user_type, str):
+        return None
+    return {
+        "match_id": match_id,
+        "match_time": match_time,
+        "team1": team1,
+        "team2": team2,
+        "user_type": user_type,
+    }
+
+
+def _schedule_job(
     match_id: int,
     user_id: str,
     bot_id: str,
+    user_type: str,
+    notify_at: datetime,
+) -> None:
+    scheduler.add_job(
+        func=_send_reminder,
+        trigger="date",
+        run_date=notify_at,
+        id=_job_id(match_id, user_id),
+        name=f"CS2比赛{match_id}提醒",
+        replace_existing=True,
+        args=[match_id, user_id, bot_id, user_type],
+    )
+
+
+async def add_reminder(
+    ev: Event,
+    match_id: int,
     team1: str,
     team2: str,
     match_time: int,
 ) -> str:
-    """添加比赛开始提醒 (match_time 为毫秒时间戳)。"""
-    notify_dt = datetime.fromtimestamp(
-        match_time / 1000, tz=_TZ_CN
-    ) - timedelta(minutes=10)
-
-    if notify_dt <= datetime.now(_TZ_CN):
+    """添加比赛开始提醒（match_time 为毫秒时间戳）。"""
+    notify_at = _notify_at(match_time)
+    if notify_at <= datetime.now(_TZ_CN):
         return "比赛已开始或即将开始，无法设置提醒"
 
-    reminders = _load()
-    jid = _job_id(match_id, user_id)
-    for r in reminders:
-        if r["match_id"] == match_id and r["user_id"] == user_id:
-            return "已设置过该比赛的提醒"
+    exist = await gs_subscribe.get_subscribe(
+        TASK_NAME,
+        user_id=ev.user_id,
+        bot_id=ev.bot_id,
+        user_type=ev.user_type,
+        uid=str(match_id),
+    )
+    if exist:
+        return "已设置过该比赛的提醒"
 
-    entry = {
+    payload: ReminderPayload = {
         "match_id": match_id,
-        "user_id": user_id,
-        "bot_id": bot_id,
+        "match_time": match_time,
         "team1": team1,
         "team2": team2,
-        "match_time": match_time,
+        "user_type": ev.user_type,
     }
-    reminders.append(entry)
-    _save(reminders)
-
-    scheduler.add_job(
-        func=_send_reminder,
-        trigger="date",
-        run_date=notify_dt,
-        id=jid,
-        name=f"比赛{match_id}提醒-{user_id}",
-        replace_existing=True,
-        args=[match_id, user_id, bot_id, team1, team2],
+    await gs_subscribe.add_subscribe(
+        _SUBSCRIBE_TYPE,
+        TASK_NAME,
+        ev,
+        extra_message=_notice_text(team1, team2, match_id),
+        uid=str(match_id),
+        extra_data=json.dumps(payload, ensure_ascii=False),
     )
+    _schedule_job(match_id, ev.user_id, ev.bot_id, ev.user_type, notify_at)
 
     match_dt = datetime.fromtimestamp(match_time / 1000, tz=_TZ_CN)
-    logger.info(f"[CS2][提醒] 已添加提醒: {team1} vs {team2} ({user_id})")
-    return f"已设置提醒，将在 {match_dt.strftime('%m-%d %H:%M')} 比赛开始前10分钟通知您"
+    logger.info(
+        f"[CS2][提醒] 已添加提醒: {team1} vs {team2} (uid={ev.user_id[:4]}***)"
+    )
+    return (
+        f"已设置提醒，将在 {match_dt.strftime('%m-%d %H:%M')} "
+        "比赛开始前10分钟通知您"
+    )
 
 
-async def remove_reminder(match_id: int, user_id: str) -> str:
+async def remove_reminder(ev: Event, match_id: int) -> str:
     """取消比赛开始提醒。"""
-    reminders = _load()
-    before = len(reminders)
-    reminders = [
-        r
-        for r in reminders
-        if not (r["match_id"] == match_id and r["user_id"] == user_id)
-    ]
-    if len(reminders) == before:
+    rows = await gs_subscribe.get_subscribe(
+        TASK_NAME,
+        user_id=ev.user_id,
+        bot_id=ev.bot_id,
+        user_type=ev.user_type,
+        uid=str(match_id),
+    )
+    if not rows:
         return "未找到该比赛的提醒"
-    _save(reminders)
 
-    with contextlib.suppress(Exception):
-        scheduler.remove_job(_job_id(match_id, user_id))
+    await gs_subscribe.delete_subscribe(
+        _SUBSCRIBE_TYPE, TASK_NAME, ev, uid=str(match_id)
+    )
+    jid = _job_id(match_id, ev.user_id)
+    if scheduler.get_job(jid) is not None:
+        scheduler.remove_job(jid)
     return "已取消该比赛的提醒"
 
 
@@ -118,64 +195,62 @@ async def _send_reminder(
     match_id: int,
     user_id: str,
     bot_id: str,
-    team1: str,
-    team2: str,
+    user_type: str,
 ) -> None:
-    """APScheduler job 回调：发送比赛即将开始通知。"""
-    try:
-        bot = gss.active_bot.get(bot_id)
-        if bot is None:
-            logger.warning(f"[CS2][提醒] bot {bot_id} 不可用，跳过推送")
-            return
-
-        msg = f"⏰ 比赛即将开始！\n{team1} vs {team2}\n比赛ID: {match_id}"
-        await bot.target_send(msg, "direct", user_id, bot_id, "")
-        logger.info(
-            f"[CS2][提醒] 已推送比赛开始提醒: {team1} vs {team2} -> {user_id}"
+    """APScheduler job 回调：把提醒推给订阅者后清理订阅。"""
+    rows = await gs_subscribe.get_subscribe(
+        TASK_NAME,
+        user_id=user_id,
+        bot_id=bot_id,
+        user_type=user_type,
+        uid=str(match_id),
+    )
+    for row in rows:
+        try:
+            code = await row.send(row.extra_message, force_direct=True)
+        except Exception:
+            logger.exception(f"[CS2][提醒] 推送失败 match={match_id}")
+        else:
+            if code == 0:
+                logger.info(f"[CS2][提醒] 已推送比赛开始提醒 match={match_id}")
+            else:
+                logger.warning(
+                    f"[CS2][提醒] 推送未送达 match={match_id} code={code}"
+                )
+        await gs_subscribe.delete_subscribe(
+            _SUBSCRIBE_TYPE, TASK_NAME, _row_event(row), uid=str(match_id)
         )
-    except Exception as e:
-        logger.error(f"[CS2][提醒] 推送失败: {e}")
-    finally:
-        reminders = _load()
-        reminders = [
-            r
-            for r in reminders
-            if not (r["match_id"] == match_id and r["user_id"] == user_id)
-        ]
-        _save(reminders)
 
 
-def reschedule_pending() -> None:
-    """在插件加载时重新注册所有未触发的提醒。"""
+@on_core_start
+async def reschedule_pending() -> None:
+    """启动后重新注册所有未触发的提醒。"""
     now = datetime.now(_TZ_CN)
-    reminders = _load()
-    valid = []
-    for r in reminders:
-        notify_dt = datetime.fromtimestamp(
-            r["match_time"] / 1000, tz=_TZ_CN
-        ) - timedelta(minutes=10)
-        if notify_dt <= now:
+    rows = await gs_subscribe.get_subscribe(TASK_NAME)
+    if not rows:
+        return
+
+    count = 0
+    for row in rows:
+        payload = _parse_payload(row.extra_data or "")
+        if payload is None:
             continue
-        valid.append(r)
-        jid = _job_id(r["match_id"], r["user_id"])
-        scheduler.add_job(
-            func=_send_reminder,
-            trigger="date",
-            run_date=notify_dt,
-            id=jid,
-            name=f"比赛{r['match_id']}提醒-{r['user_id']}",
-            replace_existing=True,
-            args=[
-                r["match_id"],
-                r["user_id"],
-                r["bot_id"],
-                r["team1"],
-                r["team2"],
-            ],
+        notify_at = _notify_at(payload["match_time"])
+        if notify_at <= now:
+            await gs_subscribe.delete_subscribe(
+                _SUBSCRIBE_TYPE,
+                TASK_NAME,
+                _row_event(row),
+                uid=str(payload["match_id"]),
+            )
+            continue
+        _schedule_job(
+            payload["match_id"],
+            row.user_id,
+            row.bot_id,
+            payload["user_type"],
+            notify_at,
         )
-    if valid:
-        logger.info(f"[CS2][提醒] 已重新注册 {len(valid)} 个待推送的比赛提醒")
-    _save(valid)
-
-
-reschedule_pending()
+        count += 1
+    if count:
+        logger.info(f"[CS2][提醒] 已重新注册 {count} 个待推送的比赛提醒")

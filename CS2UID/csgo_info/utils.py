@@ -1,12 +1,15 @@
 import asyncio
+import os
+import time
 from io import BytesIO
 from pathlib import Path
 
 import httpx
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, UnidentifiedImageError
 
 from gsuid_core.data_store import get_res_path
 from gsuid_core.logger import logger
+from gsuid_core.pool import to_thread
 from gsuid_core.utils.fonts.fonts import core_font
 from gsuid_core.utils.image.image_tools import (
     draw_pic_with_ring,
@@ -14,86 +17,151 @@ from gsuid_core.utils.image.image_tools import (
 )
 from gsuid_core.utils.image.utils import download_pic_to_image
 
-from ..utils.api.models import UserDetailhotWeapons2, UserhomeWeapon
-from ..utils.csgo_font import csgo_font_30
-from .csgo_path import TEXTURE
-
 ICON_PATH = Path(__file__).parent / "texture2d/icon"
 font_head = core_font(20)
 font_main = core_font(20)
 
+_HTTP_TIMEOUT = httpx.Timeout(30.0)
+_LOCK_STALE_SECONDS = 30.0
+_LOCK_POLL_SECONDS = 0.1
+_RETRY_TIMES = 3
+_PLACEHOLDER_SIZE = (200, 600)
+
+
+class ImageDownloadError(RuntimeError):
+    """图片下载失败"""
+
+
+def mask_steam_id(steam_id: str) -> str:
+    """SteamID 掩码, 避免日志与用户可见文案泄露完整 ID"""
+    return f"{steam_id[:4]}********{steam_id[12:]}"
+
+
+def _open_rgba(path: Path) -> Image.Image:
+    """打开本地图片并转换为 RGBA"""
+    with Image.open(path) as img:
+        img.load()
+        return img.convert("RGBA")
+
+
+def _save_rgba(img: Image.Image, path: Path) -> Image.Image:
+    """落盘并返回 RGBA 副本"""
+    img.save(path)
+    if img.mode != "RGBA":
+        img = img.convert("RGBA")
+    return img
+
+
+def _resize(img: Image.Image, size: tuple[int, int]) -> Image.Image:
+    """按目标尺寸缩放"""
+    return img.resize(size)
+
+
+def _apply_transparent(img: Image.Image, alpha_percent: float) -> Image.Image:
+    """叠加半透明白色遮罩"""
+    transparent_img = Image.new(
+        "RGBA", img.size, (255, 255, 255, int(255 * alpha_percent))
+    )
+    img.paste(transparent_img, None, transparent_img)
+    return img
+
+
+def _break_stale_lock(lock_path: Path) -> None:
+    """回收超时未更新的锁, mtime 未超时的锁保持不动"""
+    try:
+        if time.time() - lock_path.stat().st_mtime <= _LOCK_STALE_SECONDS:
+            return
+        lock_path.unlink()
+    except OSError as e:
+        logger.debug(f"[CS2] 回收陈旧锁失败: {e}")
+
+
+async def _acquire_lock(lock_path: Path) -> None:
+    """原子抢锁, 抢不到时轮询等待, 陈旧锁会被自动回收"""
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            _break_stale_lock(lock_path)
+            await asyncio.sleep(_LOCK_POLL_SECONDS)
+            continue
+        os.close(fd)
+        return
+
+
+async def _download_with_headers(img_url: str) -> Image.Image:
+    """带防盗链请求头下载 wmpvp CDN 图片"""
+    headers = {
+        "Referer": "https://www.wmpvp.com/",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; WOW64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "perfectworldarena/1.0.24060811 "
+            "Chrome/80.0.3987.163 "
+            "Electron/8.5.5 "
+            "Safari/537.36"
+        ),
+    }
+    async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
+        resp = await client.get(url=img_url, headers=headers)
+        resp.raise_for_status()
+        return Image.open(BytesIO(resp.content))
+
+
+async def _download_img(img_url: str) -> Image.Image | None:
+    """下载图片, 与 save_img 使用相同的 CDN 防盗链策略。"""
+    if "wmpvp.com" in img_url:
+        return await _download_with_headers(img_url)
+    return await download_pic_to_image(img_url)
+
+
+async def _download_to_disk(img_url: str, img_path: Path) -> Image.Image:
+    """下载图片并落盘, 连续失败抛出 ImageDownloadError"""
+    last_error: Exception | None = None
+    for attempt in range(1, _RETRY_TIMES + 1):
+        try:
+            img = await _download_img(img_url)
+            if img is None:
+                raise ImageDownloadError(f"图片内容为空: {img_url}")
+            return await to_thread(_save_rgba)(img, img_path)
+        except (httpx.HTTPError, OSError, ImageDownloadError) as e:
+            last_error = e
+            logger.warning(f"[CS2] 图片下载失败, 第 {attempt} 次: {e}")
+            img_path.unlink(missing_ok=True)
+    raise ImageDownloadError(f"图片下载失败: {img_url}") from last_error
+
 
 async def save_img(
     img_url: str, img_type: str, size: tuple[int, int] | None = None
-):
-    """下载图片并缓存以读取"""
-    map_img = Image.new("RGBA", (200, 600), (0, 0, 0, 255))
+) -> Image.Image:
+    """下载图片并缓存到本地"""
     img_path = get_res_path("CS2UID") / img_type / img_url.split("/")[-1]
     lock_path = img_path.parent / (img_path.stem + ".lock")
     img_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # 使用 lock 文件防止并发下载同一图片
-    while lock_path.exists():
-        await asyncio.sleep(0.1)
-
-    if not img_path.is_file():
-        lock_path.touch()
-        try:
-            for i in range(3):
-                try:
-                    # wmpvp CDN 防盗链需要 Referer + UA
-                    if "wmpvp.com" in img_url:
-                        headers = {
-                            "Referer": "https://www.wmpvp.com/",
-                            "User-Agent": (
-                                "Mozilla/5.0 (Windows NT 10.0; WOW64) "
-                                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                                "perfectworldarena/1.0.24060811 "
-                                "Chrome/80.0.3987.163 "
-                                "Electron/8.5.5 "
-                                "Safari/537.36"
-                            ),
-                        }
-                        async with httpx.AsyncClient(timeout=None) as client:
-                            resp = await client.get(
-                                url=img_url, headers=headers
-                            )
-                            map_img = Image.open(BytesIO(resp.content))
-                    else:
-                        map_img = await download_pic_to_image(img_url)
-                    if map_img:
-                        # 先保存原始图片，再转换模式返回
-                        map_img.save(img_path)
-                        # 转换为 RGBA 模式返回
-                        if map_img.mode != "RGBA":
-                            map_img = map_img.convert("RGBA")
-                        break
-                    logger.warning(f"图片下载错误，正在尝试第{i + 2}次")
-                    if i == 2:
-                        raise Exception("图片下载失败！")
-                except Exception:
-                    continue
-        finally:
-            if lock_path.exists():
-                lock_path.unlink()
-
+    if img_path.is_file():
+        map_img = await to_thread(_open_rgba)(img_path)
     else:
-        map_img = Image.open(img_path)
-        if map_img.mode != "RGBA":
-            map_img = map_img.convert("RGBA")
+        await _acquire_lock(lock_path)
+        try:
+            if img_path.is_file():
+                map_img = await to_thread(_open_rgba)(img_path)
+            else:
+                map_img = await _download_to_disk(img_url, img_path)
+        finally:
+            lock_path.unlink(missing_ok=True)
+
     if size:
-        map_img = map_img.resize(size)
+        map_img = await to_thread(_resize)(map_img, size)
     return map_img
 
 
 async def batch_download_images(
     url_list: list[tuple[str, str]],
 ) -> dict[str, Image.Image]:
-    seen = set()
-    unique_urls = {}
+    unique_urls: dict[str, str] = {}
     for url, typ in url_list:
-        if url not in seen:
-            seen.add(url)
+        if url not in unique_urls:
             unique_urls[url] = typ
 
     async def download_one(
@@ -103,26 +171,26 @@ async def batch_download_images(
 
         if img_path.is_file():
             try:
-                img = Image.open(img_path)
-                return img_url, img.convert(
-                    "RGBA"
-                ) if img.mode != "RGBA" else img
-            except Exception:
-                pass
+                img = await to_thread(_open_rgba)(img_path)
+            except (UnidentifiedImageError, OSError) as e:
+                logger.warning(f"[CS2] 本地图片损坏, 重新下载: {e}")
+                img_path.unlink(missing_ok=True)
+            else:
+                return img_url, img
 
         img_path.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(3):
+        for attempt in range(1, _RETRY_TIMES + 1):
             try:
                 img = await _download_img(img_url)
-                if img:
-                    img.save(img_path)
-                    return img_url, img.convert(
-                        "RGBA"
-                    ) if img.mode != "RGBA" else img
-            except Exception:
-                continue
+                if img is None:
+                    raise ImageDownloadError(f"图片内容为空: {img_url}")
+                return img_url, await to_thread(_save_rgba)(img, img_path)
+            except (httpx.HTTPError, OSError, ImageDownloadError) as e:
+                logger.warning(f"[CS2] 图片下载失败, 第 {attempt} 次: {e}")
+                img_path.unlink(missing_ok=True)
 
-        return img_url, Image.new("RGBA", (200, 600), (0, 0, 0, 255))
+        logger.warning(f"[CS2] 图片下载失败, 使用占位图: {img_url}")
+        return img_url, Image.new("RGBA", _PLACEHOLDER_SIZE, (0, 0, 0, 255))
 
     return {
         url: img
@@ -130,26 +198,6 @@ async def batch_download_images(
             *[download_one(url, typ) for url, typ in unique_urls.items()]
         )
     }
-
-
-async def _download_img(img_url: str) -> Image.Image | None:
-    """下载图片, 与 save_img 使用相同的 CDN 防盗链策略。"""
-    if "wmpvp.com" in img_url:
-        headers = {
-            "Referer": "https://www.wmpvp.com/",
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; WOW64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "perfectworldarena/1.0.24060811 "
-                "Chrome/80.0.3987.163 "
-                "Electron/8.5.5 "
-                "Safari/537.36"
-            ),
-        }
-        async with httpx.AsyncClient(timeout=None) as client:
-            resp = await client.get(url=img_url, headers=headers)
-            return Image.open(BytesIO(resp.content))
-    return await download_pic_to_image(img_url)
 
 
 async def paste_img(
@@ -162,10 +210,8 @@ async def paste_img(
     long: tuple[int, int] = (0, 900),
     color: tuple[int, int, int, int] | str = (0, 0, 0, 255),
     is_white: bool = True,
-):
+) -> None:
     """贴文字"""
-    # draw = ImageDraw.Draw(img)
-
     # 字体
     font = core_font(size)
 
@@ -201,12 +247,11 @@ async def simple_paste_img(
     max_length: int = 1000,
     center: bool = False,
     line_space: float | None = None,
-):
+) -> None:
     """无白框贴文字"""
     font = font_main if size == 20 else core_font(size)
     draw = ImageDraw.Draw(img)
     draw.text(site, msg, fill=color, font=font)
-    # 以后替换
     draw_text_by_line(
         img=img,
         pos=site,
@@ -219,7 +264,9 @@ async def simple_paste_img(
     )
 
 
-async def assign_rank(rank_score: int, is_rank: bool = True):
+async def assign_rank(
+    rank_score: int, is_rank: bool = True
+) -> tuple[str, float]:
     if not is_rank:
         return "未定级", 0
 
@@ -247,8 +294,10 @@ async def assign_rank(rank_score: int, is_rank: bool = True):
         return "S", (rank_score - 2401) / 200
 
 
-async def resize_image_to_percentage(img: Image.Image, percentage: float):
-    """图片缩放"""
+def resize_image_to_percentage(
+    img: Image.Image, percentage: float
+) -> Image.Image:
+    """图片缩放(同步重活, 请在 to_thread 内调用)"""
     width, height = img.size
     new_width = int(width * percentage / 100)
     new_height = int(height * percentage / 100)
@@ -260,9 +309,9 @@ async def resize_image_to_percentage(img: Image.Image, percentage: float):
     return out_img
 
 
-async def add_detail(img: Image.Image):
+async def add_detail(img: Image.Image) -> Image.Image:
     Create = "Create by GsCore"
-    Power = "Power by CS2UID"
+    Power = "Powered by CS2UID"
     Design = "Design by Agnes Digital"
     Data = "Data by Perfect World"
     await paste_img(
@@ -274,102 +323,23 @@ async def add_detail(img: Image.Image):
     return img
 
 
-async def load_groudback(
+async def load_background(
     bg_img_path: Path | Image.Image, alpha_percent: float = 0.5
-):
+) -> Image.Image:
     """加载背景图
     透明一半"""
     if isinstance(bg_img_path, Path):
-        first_img = Image.open(bg_img_path)
-        if first_img.mode != "RGBA":
-            first_img = first_img.convert("RGBA")
+        first_img = await to_thread(_open_rgba)(bg_img_path)
     else:
         first_img = bg_img_path
-    transparent_img = Image.new(
-        "RGBA", first_img.size, (255, 255, 255, int(255 * alpha_percent))
-    )
-    first_img.paste(transparent_img, None, transparent_img)
-
-    return first_img
+    return await to_thread(_apply_transparent)(first_img, alpha_percent)
 
 
-async def new_para_img(map_url: str, logo_url: str):
-    """生成地图四边形图片
-    大小200*600"""
-    map_path = get_res_path("CS2UID") / "map"
-    map_path.mkdir(parents=True, exist_ok=True)
-
-    # 地图像素为750*480，做渐变遮罩
-    map_img = await save_img(map_url, "map")
-    if map_img.mode != "RGBA":
-        map_img = map_img.convert("RGBA")
-
-    width, height = map_img.size
-    result_img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    gradient_length = 100
-    start_y = 380
-    alpha_band = [
-        min(255, int((y - start_y) * 255 / gradient_length))
-        for y in range(start_y, start_y + gradient_length)
-    ]
-    # numpy 向量化绘制底部黑色渐变
-    try:
-        import numpy as np
-
-        arr = np.array(result_img)
-        for offset, alpha in enumerate(alpha_band):
-            arr[start_y + offset, :, 3] = alpha
-        result_img = Image.fromarray(arr, mode="RGBA")
-    except ImportError:
-        pixels = result_img.load()
-        for offset, alpha in enumerate(alpha_band):
-            for x in range(width):
-                pixels[x, start_y + offset] = (0, 0, 0, alpha)
-
-    map_img.paste(result_img, None, result_img)
-
-    logo_img = await save_img(logo_url, "map")
-
-    img = Image.new("RGBA", (200, 600), (0, 0, 0, 255))
-    img.paste(map_img.resize((300, 192)))
-
-    # 改成四边形形状
-    mask = Image.new("L", img.size, 255)
-    draw = ImageDraw.Draw(mask)
-    draw.polygon([(0, 0), (200, 0), (0, 80)], fill=0)
-    draw.polygon([(0, 600), (200, 520), (200, 600)], fill=0)
-
-    # numpy 向量化应用遮罩 (alpha=0 即透明)
-    try:
-        import numpy as np
-
-        img_arr = np.array(img)
-        mask_arr = np.array(mask)
-        img_arr[mask_arr == 0, 3] = 0
-        img = Image.fromarray(img_arr, mode="RGBA")
-    except ImportError:
-        img_data = img.load()
-        mask_data = mask.load()
-        if img_data and mask_data:
-            for x in range(img.size[0]):
-                for y in range(img.size[1]):
-                    if mask_data[x, y] == 0:
-                        img_data[x, y] = img_data[x, y][:3] + (0,)
-
-    bg = Image.open(ICON_PATH / "main2.png")
-    img.paste(bg, (0, 0), bg)
-    img.paste(logo_img.resize((60, 60)), (70, 35), logo_img.resize((60, 60)))
-
-    return img
-
-
-async def make_head_img(uid: str, name: str, avatar: str):
+async def make_head_img(uid: str, name: str, avatar: str) -> Image.Image:
     """制作图片标题部分
     大小像素900*500
     """
-    head_bg = Image.open(ICON_PATH / "header.png")
-    if head_bg.mode == "RGB":
-        head_bg = head_bg.convert("RGBA")
+    head_bg = await to_thread(_open_rgba)(ICON_PATH / "header.png")
     head_img = Image.new("RGBA", head_bg.size, (0, 0, 0, 0))
     head_img.paste(head_bg, (0, 100))
 
@@ -378,101 +348,15 @@ async def make_head_img(uid: str, name: str, avatar: str):
     await simple_paste_img(head_img, uid, (20, 205), size=35, fonts="head")
 
     head = await save_img(avatar, "map")
-    round_head = await draw_pic_with_ring(head, 200)
+    round_head = await to_thread(draw_pic_with_ring)(head, 200)
     head_img.paste(round_head, (620, 70), round_head)
 
     return head_img
 
 
-async def make_weapen_img(usr_weapon: UserDetailhotWeapons2):
-    """武器图片制作"""
-    out_img = Image.open(ICON_PATH / "main1.png").resize((200, 300))
-    weap = await save_img(usr_weapon["image"], "weapen")
-    weap_out = await resize_image_to_percentage(weap, 14)
-    # weap_out = await draw_pic_with_ring(weap_out, 5)
-    out_img.paste(weap_out, (40, 25), weap_out)
-
-    await simple_paste_img(
-        out_img,
-        f"{usr_weapon['nameZh']}",
-        (10, 70),
-        size=30,
-    )
-    sa = usr_weapon["sprayAccuracy"]
-    sa_out = f"{(sa * 100):.2f}%" if sa else sa
-    hs = usr_weapon["headshotRate"]
-    hs_out = f"{(hs * 100):.2f}%" if hs else hs
-    fs = usr_weapon["firstShotAccuracy"]
-    fs_out = f"{(fs * 100):.2f}%" if fs else fs
-    print_msg = [
-        f"击杀数：{usr_weapon['killNum']}",
-        f"首发命中率：{fs_out}",
-        f"击杀时间：{usr_weapon['avgTimeToKill']}ms",
-        f"扫射精准率：{sa_out}",
-        f"爆头率：{hs_out}",
-    ]
-    color_msg = [
-        usr_weapon["levelAvgKillNum"],
-        usr_weapon["levelAccuracy"],
-        usr_weapon["levelAvgTimeToKill"],
-        usr_weapon["levelAvgDamage"],
-        usr_weapon["levelHeadshotRate"],
-    ]
-
-    index = 0
-    for i, one_msg in enumerate(print_msg):
-        try:
-            await simple_paste_img(
-                out_img,
-                one_msg,
-                (10, 120 + index * 30),
-                color=await rank_to_color(color_msg[i]),
-            )
-            index += 1
-        except Exception as E:
-            logger.warning(E)
-
-    return out_img
-
-
-async def make_homeweapen_img(usr_weapon: UserhomeWeapon):
-    out_img = Image.open(ICON_PATH / "main1.png").resize((200, 300))
-    weap = await save_img(usr_weapon["weaponImage"], "weapen")
-    weap_out = await resize_image_to_percentage(weap, 14)
-    # weap_out = await draw_pic_with_ring(weap_out, 5)
-    out_img.paste(weap_out, (40, 25), weap_out)
-
-    await simple_paste_img(
-        out_img, usr_weapon["weaponName"], (10, 70), size=30
-    )
-
-    avkill = usr_weapon["weaponKill"] / usr_weapon["totalMatch"]
-    hs = (
-        usr_weapon["weaponHeadShot"] / usr_weapon["weaponKill"]
-        if usr_weapon["weaponKill"]
-        else 0
-    )
-    hs_out = f"{(hs * 100):.2f}%" if hs else "0%"
-
-    print_msg = [
-        f"使用场次：{usr_weapon['totalMatch']}次",
-        f"击杀数：{usr_weapon['weaponKill']}",
-        f"场均击杀：{avkill:.2f}",
-        f"爆头率：{hs_out}",
-    ]
-
-    for index, one_msg in enumerate(print_msg):
-        try:
-            await simple_paste_img(out_img, one_msg, (10, 120 + index * 30))
-        except Exception as E:
-            logger.warning(f"Error pasting text to image: {E}")
-
-    return out_img
-
-
 async def rank_to_color(
     rank: str, green: str = "A", blue: str = "B", red: str = "C"
-):
+) -> str:
     if rank.upper() == green:
         return "green"
     if rank.upper() == blue:
@@ -482,40 +366,13 @@ async def rank_to_color(
     return "black"
 
 
-async def scoce_to_color(
+async def score_to_color(
     rank: float, green: float, blue: float, red: float = 0
-):
-    switch = {green: "green", blue: "blue", red: "red"}
-    return switch.get(rank, "black")
-
-
-async def percent_to_img(percent: float, size: tuple = (211, 46)):
-    """由半分比转化为图"""
-    # 31*46
-    img_none = Image.open(ICON_PATH / "none.png")
-    img_yellow = Image.open(ICON_PATH / "yellow.png")
-    img_out = Image.new("RGBA", (211, 46), (0, 0, 0, 0))
-    for i in range(10):
-        if percent > 0:
-            img_out.paste(img_yellow, (i * 20, 0), img_yellow)
-        else:
-            img_out.paste(img_none, (i * 20, 0), img_none)
-        percent -= 0.1
-    return img_out.resize(size)
-
-
-async def draw_card(
-    img: Image.Image,
-    txt: str,
-    site: tuple[int, int],
-    color: str = "blue",
-    font=csgo_font_30,
-):
-    """画卡片"""
-    pj_img = Image.open(TEXTURE / "base" / "color" / f"{color}.png")
-    pj_text = txt
-    pj_draw = ImageDraw.Draw(pj_img)
-    pj_draw.text(
-        (118, 24), f"评价：{pj_text}", (255, 255, 255, 255), font, "mm"
-    )
-    img.paste(pj_img, site, pj_img)
+) -> str:
+    if rank == green:
+        return "green"
+    if rank == blue:
+        return "blue"
+    if rank == red:
+        return "red"
+    return "black"

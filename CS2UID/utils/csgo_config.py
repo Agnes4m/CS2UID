@@ -32,11 +32,26 @@ DEFAULT_MATCH_TYPES: dict[str, int] = {
     "自定义": 14,
 }
 
+_DEFAULT_EVENT_PAGE_SIZE = 10
+_DEFAULT_LOGIN_PLATFORM = "完美"
+
 
 def get_match_types() -> dict[str, int]:
-    """返回当前生效的对局类型映射。
-
-    后续如果接入 gsuid_core 配置系统,可在此处读取 majs_config 覆盖。
-    当前直接返回默认值。
-    """
+    """返回当前生效的对局类型映射。"""
     return dict(DEFAULT_MATCH_TYPES)
+
+
+def get_event_page_size() -> int:
+    """赛事列表每次请求的条目数。"""
+    item = majs_config.get_config("EventPageSize")
+    if isinstance(item, GsIntConfig):
+        return item.data
+    return _DEFAULT_EVENT_PAGE_SIZE
+
+
+def get_login_platform() -> str:
+    """【登录】指令的默认平台。"""
+    item = majs_config.get_config("DefaultLoginPlatform")
+    if isinstance(item, GsStrConfig):
+        return item.data
+    return _DEFAULT_LOGIN_PLATFORM

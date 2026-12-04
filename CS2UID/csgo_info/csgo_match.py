@@ -4,6 +4,7 @@ from PIL import Image
 
 from gsuid_core.data_store import get_res_path
 from gsuid_core.logger import logger
+from gsuid_core.pool import to_thread
 from gsuid_core.utils.image.convert import convert_img
 from gsuid_core.utils.image.image_tools import draw_pic_with_ring
 from gsuid_core.utils.image.utils import download_pic_to_image
@@ -12,18 +13,20 @@ from ..utils.api.models import Match
 from ..utils.cache import save_json_cached
 from ..utils.csgo_api import pf_api
 from ..utils.error_reply import get_error
-from .utils import add_detail, load_groudback, paste_img
+from .utils import add_detail, load_background, mask_steam_id, paste_img
 
 TEXTURE = Path(__file__).parent / "texture2d"
 
 
 async def get_csgo_match_img(
-    user_id, uid: str, tag: int, _type: int
+    user_id: str, uid: str, tag: int, _type: int
 ) -> str | bytes:
     detail = await pf_api.get_csgopfmatch(uid, tag, _type)
-    logger.debug(detail)
-    if isinstance(detail, dict) and detail["data"] is None:
+    if isinstance(detail, int):
+        return get_error(detail)
+    if detail["data"] is None:
         return detail["errorMessage"]
+    logger.debug(f"[CS2] 对局记录条数: {len(detail['data']['matchList'])}")
     if tag == 1:
         msg = await pf_api.get_csgohomedetail(uid)
         if isinstance(msg, int):
@@ -36,13 +39,11 @@ async def get_csgo_match_img(
             return get_error(msg)
         name = msg["data"]["name"]
         avatar = msg["data"]["avatar"]
-    if isinstance(detail, int):
-        return get_error(detail)
     detail_path: Path = (
         get_res_path("CS2UID") / "match" / user_id / "match.json"
     )
-    logger.info(f"[CS2] Match detail path: {detail_path}")
-    save_json_cached(
+    logger.debug(f"[CS2] Match detail path: {detail_path}")
+    await to_thread(save_json_cached)(
         detail,
         detail_path,
         platform="pf",
@@ -84,7 +85,7 @@ async def create_one_match_img(detail: Match) -> Image.Image:
 
     img = Image.new("RGBA", (800, 80), color=color)
     logo = await download_pic_to_image(detail["mapLogo"])
-    round_logo = await draw_pic_with_ring(logo, 50)
+    round_logo = await to_thread(draw_pic_with_ring)(logo, 50)
     img.paste(round_logo, (10, 10), round_logo)
 
     await paste_img(
@@ -117,18 +118,18 @@ async def draw_csgo_match_img(
     detail: list[Match], name: str, avatar: str, uid: str, match_type: str
 ) -> bytes | str:
     if not detail:
-        return "token已过期"
+        return "暂无对局记录"
 
-    uid = uid[:4] + "********" + uid[12:]
+    uid = mask_steam_id(uid)
 
     # 背景图
-    img = await load_groudback(Path(TEXTURE / "bg" / "4.jpg"))
+    img = await load_background(Path(TEXTURE / "bg" / "4.jpg"))
 
     # 头像
     if img.mode == "RGB":
         img = img.convert("RGBA")
     head = await download_pic_to_image(avatar)
-    round_head = await draw_pic_with_ring(head, 200)
+    round_head = await to_thread(draw_pic_with_ring)(head, 200)
     img.paste(round_head, (350, 50), round_head)
 
     await paste_img(img, f"昵称：  {name}", 40, (300, 300), is_mid=True)
@@ -141,7 +142,5 @@ async def draw_csgo_match_img(
             break
         one_img = await create_one_match_img(detail[i])
         img.paste(one_img, (50, 400 + 120 * i), one_img)
-        # if detail[i]["greenMatch"]:
-        #     img.paste(green_logo, (20, 400 + 120 * i), green_logo)
 
     return await convert_img(await add_detail(img))

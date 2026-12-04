@@ -1,11 +1,12 @@
-"""csgo_config 业务常量 + migrations.sql 加载单元测试。"""
-
-from pathlib import Path
+"""csgo_config 业务常量 + 数据库迁移单元测试。"""
 
 from CS2UID.utils.csgo_config import (
     DEFAULT_MATCH_TYPES,
+    get_event_page_size,
+    get_login_platform,
     get_match_types,
 )
+from CS2UID.utils.database.migrations import MIGRATIONS
 
 
 def test_default_match_types_contains_all_categories():
@@ -30,10 +31,17 @@ def test_match_types_known_values():
     assert DEFAULT_MATCH_TYPES["自定义"] == 14
 
 
-def test_migrations_py_exists_and_contains_alter():
-    fp = Path("CS2UID/utils/database/migrations.py")
-    assert fp.is_file()
-    text = fp.read_text(encoding="utf-8")
-    assert "ALTER TABLE CS2Bind" in text
-    assert "platform" in text
-    assert "domain" in text
+def test_config_readers_return_typed_values():
+    assert isinstance(get_event_page_size(), int)
+    assert get_event_page_size() > 0
+    assert isinstance(get_login_platform(), str)
+    assert get_login_platform()
+
+
+def test_migrations_are_cross_database_safe():
+    """MySQL 不允许 TEXT 列带 DEFAULT, SQLite 会把双引号当标识符。"""
+    assert MIGRATIONS
+    for sql in MIGRATIONS:
+        assert "TEXT DEFAULT" not in sql.upper()
+        assert '"' not in sql
+        assert sql.upper().startswith("ALTER TABLE CS2BIND ADD COLUMN")

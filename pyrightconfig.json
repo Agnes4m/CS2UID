@@ -1,0 +1,7 @@
+{
+  "typeCheckingMode": "standard",
+  "pythonVersion": "3.11",
+  "include": ["CS2UID"],
+  "exclude": ["**/__pycache__", "**/.venv", "tests", "img"],
+  "reportMissingTypeStubs": "none"
+}

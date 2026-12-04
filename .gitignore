@@ -163,3 +163,11 @@ cython_debug/
 
 *.log
 /test
+
+# 运行时与本地残留
+pytest-of-*/
+data/
+*.db
+*.sqlite3
+.idea/
+

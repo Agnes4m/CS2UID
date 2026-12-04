@@ -5,7 +5,7 @@ import pytest
 from CS2UID.csgo_info.utils import (
     assign_rank,
     rank_to_color,
-    scoce_to_color,
+    score_to_color,
 )
 from CS2UID.utils.platform import _parse_s_value as parse_s_value
 
@@ -98,8 +98,8 @@ async def test_rank_to_color():
 
 
 @pytest.mark.asyncio
-async def test_scoce_to_color():
-    assert await scoce_to_color(2.0, 2.0, 1.0) == "green"
-    assert await scoce_to_color(1.0, 2.0, 1.0) == "blue"
-    assert await scoce_to_color(0.0, 2.0, 1.0) == "red"
-    assert await scoce_to_color(0.5, 2.0, 1.0) == "black"
+async def test_score_to_color():
+    assert await score_to_color(2.0, 2.0, 1.0) == "green"
+    assert await score_to_color(1.0, 2.0, 1.0) == "blue"
+    assert await score_to_color(0.0, 2.0, 1.0) == "red"
+    assert await score_to_color(0.5, 2.0, 1.0) == "black"

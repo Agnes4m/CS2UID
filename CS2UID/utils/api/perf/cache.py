@@ -2,19 +2,33 @@
 
 import time
 from collections import OrderedDict
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Awaitable, Callable
+from functools import wraps
+from typing import Generic, ParamSpec, TypedDict, TypeVar
 
 from gsuid_core.logger import logger
 
+T = TypeVar("T")
+P = ParamSpec("P")
 
-class ResponseCache:
+
+class ResponseCacheStats(TypedDict):
+    """缓存统计信息"""
+
+    total: int
+    expired: int
+    valid: int
+    maxsize: int
+    ttl: int
+
+
+class ResponseCache(Generic[T]):
     """
     基于TTL的LRU缓存
 
     特点:
     - TTL过期时间
-    - LRU淘汰策略
+    - LRU淘汰策略（上限 maxsize）
     - 线程安全（asyncio场景下单线程无需锁）
 
     用途:
@@ -34,20 +48,22 @@ class ResponseCache:
         """
         self._maxsize = maxsize
         self._ttl = ttl
-        self._cache: OrderedDict[str, tuple[Any, float]] = OrderedDict()
+        self._cache: OrderedDict[str, tuple[T, float]] = OrderedDict()
 
         logger.info(
             f"[CS2][ResponseCache] 初始化 (maxsize={maxsize}, ttl={ttl}s)"
         )
 
-    def _make_key(self, namespace: str, *args, **kwargs) -> str:
+    def _make_key(
+        self, namespace: str, *args: object, **kwargs: object
+    ) -> str:
         """生成缓存key"""
         parts = [namespace]
         parts.extend(str(arg) for arg in args)
         parts.extend(f"{k}={v}" for k, v in sorted(kwargs.items()))
         return "|".join(parts)
 
-    def get(self, key: str) -> Any | None:
+    def get(self, key: str) -> T | None:
         """
         获取缓存值
 
@@ -63,18 +79,16 @@ class ResponseCache:
 
         value, expires_at = self._cache[key]
 
-        # 检查是否过期
         if time.time() > expires_at:
             logger.debug(f"[CS2][ResponseCache] 已过期: {key[:20]}...")
             del self._cache[key]
             return None
 
-        # 移动到末尾（最近使用）
         self._cache.move_to_end(key)
         logger.debug(f"[CS2][ResponseCache] 命中: {key[:20]}...")
         return value
 
-    def set(self, key: str, value: Any, ttl: int | None = None):
+    def set(self, key: str, value: T, ttl: int | None = None) -> None:
         """
         设置缓存
 
@@ -92,8 +106,8 @@ class ResponseCache:
         if key in self._cache:
             del self._cache[key]
 
-        # 如果缓存已满，删除最旧的条目
-        if len(self._cache) >= self._maxsize:
+        # 缓存已满时按 LRU 淘汰最旧的条目
+        while len(self._cache) >= self._maxsize:
             oldest_key = next(iter(self._cache))
             del self._cache[oldest_key]
             logger.debug(f"[CS2][ResponseCache] LRU淘汰: {oldest_key[:20]}...")
@@ -113,15 +127,19 @@ class ResponseCache:
             return True
         return False
 
-    def clear(self):
+    def clear(self) -> None:
         """清空所有缓存"""
         count = len(self._cache)
         self._cache.clear()
         logger.info(f"[CS2][ResponseCache] 已清空 {count} 条缓存")
 
-    def cached(self, namespace: str, ttl: int | None = None):
+    def cached(
+        self, namespace: str, ttl: int | None = None
+    ) -> Callable[[Callable[P, Awaitable[T]]], Callable[P, Awaitable[T]]]:
         """
         装饰器方式使用缓存
+
+        需要手动失效时直接调用 `cache.delete(key)` 或 `cache.clear()`。
 
         Args:
             namespace: 命名空间，用于区分不同类型的缓存
@@ -133,39 +151,29 @@ class ResponseCache:
                 return await api.fetch_user(uid)
         """
 
-        def decorator(func: Callable) -> Callable:
-            async def wrapper(*args, **kwargs):
+        def decorator(
+            func: Callable[P, Awaitable[T]],
+        ) -> Callable[P, Awaitable[T]]:
+            @wraps(func)
+            async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
                 key = self._make_key(namespace, *args, **kwargs)
 
-                # 尝试从缓存获取
                 cached_value = self.get(key)
                 if cached_value is not None:
                     return cached_value
 
-                # 执行实际函数
                 result = await func(*args, **kwargs)
 
-                # 缓存结果
                 if result is not None:
                     self.set(key, result, ttl)
 
                 return result
 
-            # 保留原函数信息
-            wrapper.__name__ = func.__name__
-            wrapper.__doc__ = func.__doc__
-
-            # 提供手动清除缓存的方法
-            wrapper.invalidate = lambda *a, **kw: self.delete(
-                self._make_key(namespace, *a, **kw)
-            )
-            wrapper.clear = self.clear
-
             return wrapper
 
         return decorator
 
-    def get_stats(self) -> dict[str, Any]:
+    def get_stats(self) -> ResponseCacheStats:
         """获取缓存统计信息"""
         now = time.time()
         expired = sum(1 for _, (_, exp) in self._cache.items() if now > exp)
@@ -180,13 +188,13 @@ class ResponseCache:
 
 
 # 全局实例 - 默认配置
-_response_cache: ResponseCache | None = None
+_response_cache: ResponseCache[object] | None = None
 
 
 def get_response_cache(
     maxsize: int = 1000,
     ttl: int = 300,
-) -> ResponseCache:
+) -> ResponseCache[object]:
     """获取响应缓存单例"""
     global _response_cache
     if _response_cache is None:
