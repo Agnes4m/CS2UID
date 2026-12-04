@@ -27,6 +27,7 @@ from .utils import (
     fit_text,
     format_ratio,
     mask_steam_id,
+    resize_lanczos,
 )
 
 _AVATAR_SIZE = (100, 100)
@@ -129,7 +130,7 @@ def _render_csgohome_info_img(
     uid = mask_steam_id(detail["steamId"])
 
     img = _open_rgba(TEXTURE / "base" / "bg.jpg")
-    img_bg = _open_rgba(TEXTURE / "bg" / "2.jpg").resize((1000, 2400))
+    img_bg = resize_lanczos(_open_rgba(TEXTURE / "bg" / "2.jpg"), (1000, 2400))
     new_alpha = Image.new("L", img_bg.size, 90)
     img_bg_out = Image.merge("RGBA", img_bg.split()[:3] + (new_alpha,))
     img.paste(img_bg_out, (0, 0), img_bg_out)
@@ -195,17 +196,22 @@ def _draw_map_panel(
     for i in range(min(_MAX_MAPS, len(detail["hotMaps"]))):
         usr_map = detail["hotMaps"][i]
 
-        map_img = _pick_image(downloaded_images, usr_map["mapImage"])
-        map_img = map_img.resize((470, 180))
+        map_img = resize_lanczos(
+            _pick_image(downloaded_images, usr_map["mapImage"]), (470, 180)
+        )
         new_alpha = Image.new("L", map_img.size, 128)
         map_img = Image.merge("RGBA", (map_img.split()[:3] + (new_alpha,)))
 
-        map_logo = _pick_image(downloaded_images, usr_map["mapLogo"])
-        map_logo = map_logo.resize((50, 50))
+        map_logo = resize_lanczos(
+            _pick_image(downloaded_images, usr_map["mapLogo"]), (50, 50)
+        )
         easy_paste(map_img, map_logo, (40, 60), "cc")
-        rank_img = _open_rgba(
-            TEXTURE / "rank_gp" / f"{_clamp_rank(usr_map['rank'])}.png"
-        ).resize((100, 40))
+        rank_img = resize_lanczos(
+            _open_rgba(
+                TEXTURE / "rank_gp" / f"{_clamp_rank(usr_map['rank'])}.png"
+            ),
+            (100, 40),
+        )
         easy_paste(map_img, rank_img, (70, 120), "cc")
 
         map_draw = ImageDraw.Draw(map_img)
@@ -250,21 +256,24 @@ def _draw_weapon_panel(
     for i in range(min(_MAX_WEAPONS, len(detail["hotWeapons"]))):
         usr_weapon = detail["hotWeapons"][i]
 
-        card = _open_rgba(TEXTURE / "base" / "weapon_bg.png").resize(
-            (500, 110)
+        card = resize_lanczos(
+            _open_rgba(TEXTURE / "base" / "weapon_bg.png"), (500, 110)
         )
-        # 贴图烘焙的「首发命中 / 击杀时间」无对应字段, 覆盖后重绘为真实指标
+        # 贴图烘焙的「首发命中 / 击杀时间」接口无对应字段, 用同卡干净纹理
+        # 盖掉整排灰标签, 改画真实指标, 免得半排旧标签和新文字混在一起
+        clean_strip = card.crop((0, 44, 500, 70))
+        card.paste(clean_strip, (0, 70))
         card_draw = ImageDraw.Draw(card)
-        card_draw.rectangle((0, 70, 499, 94), fill=(0, 0, 0, 90))
 
         weapon_img = _pick_image(downloaded_images, usr_weapon["weaponImage"])
-        weapon_img = weapon_img.resize(
+        weapon_img = resize_lanczos(
+            weapon_img,
             (
                 max(1, int(weapon_img.size[0] * 0.2)),
                 max(1, int(weapon_img.size[1] * 0.2)),
-            )
+            ),
         )
-        easy_paste(card, weapon_img, (100, 58), "cc")
+        easy_paste(card, weapon_img, (100, 54), "cc")
 
         weapon_kill = usr_weapon["weaponKill"]
         head_shot = usr_weapon["weaponHeadShot"]
@@ -344,7 +353,7 @@ def _draw_level_badge(
         csgo_font_18,
     )
 
-    bar_left, bar_top, bar_right = 626, 118, 950
+    bar_left, bar_top, bar_right = 626, 118, 866
     draw.rounded_rectangle(
         (bar_left, bar_top, bar_right, bar_top + 14),
         radius=7,
@@ -366,7 +375,7 @@ def _draw_level_badge(
     )
 
     if level_icon is not None:
-        icon = level_icon.resize(_LEVEL_ICON_SIZE)
+        icon = resize_lanczos(level_icon, _LEVEL_ICON_SIZE)
         easy_paste(titel_img, icon, (930, 118), "cc")
 
 

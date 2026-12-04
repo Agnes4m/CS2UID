@@ -117,9 +117,9 @@ def _save_rgba(img: Image.Image, path: Path) -> Image.Image:
     return img
 
 
-def _resize(img: Image.Image, size: tuple[int, int]) -> Image.Image:
-    """按目标尺寸缩放"""
-    return img.resize(size)
+def resize_lanczos(img: Image.Image, size: tuple[int, int]) -> Image.Image:
+    """缩小图标必须用 LANCZOS, 默认重采样会把小图标糊掉"""
+    return img.resize(size, Image.Resampling.LANCZOS, reducing_gap=3.0)
 
 
 def _apply_transparent(img: Image.Image, alpha_percent: float) -> Image.Image:
@@ -218,7 +218,7 @@ async def save_img(
             lock_path.unlink(missing_ok=True)
 
     if size:
-        map_img = await to_thread(_resize)(map_img, size)
+        map_img = await to_thread(resize_lanczos)(map_img, size)
     return map_img
 
 
@@ -397,7 +397,7 @@ def resize_image_to_percentage(
     out_img = Image.new(
         "RGBA", (new_width, new_height), color=(255, 255, 255, 255)
     )
-    pic_new = img.resize((new_width, new_height))
+    pic_new = resize_lanczos(img, (new_width, new_height))
     out_img.paste(pic_new)
     return out_img
 

@@ -1,6 +1,7 @@
 """csgo_info/utils.py 工具函数单元测试。"""
 
 import pytest
+from PIL import Image
 
 from CS2UID.csgo_info.panels import nice_step
 from CS2UID.csgo_info.utils import (
@@ -8,6 +9,7 @@ from CS2UID.csgo_info.utils import (
     fit_text,
     format_ratio,
     rank_to_color,
+    resize_lanczos,
     score_to_color,
 )
 from CS2UID.utils.csgo_font import csgo_font_20
@@ -129,3 +131,11 @@ def test_nice_step_picks_readable_unit():
     assert nice_step(10) == 2
     assert nice_step(1400) == 500
     assert nice_step(0) == 10
+
+
+def test_resize_lanczos_downscales_icon():
+    """图标缩小走 LANCZOS, 保证尺寸正确且不是全黑"""
+    src = Image.new("RGBA", (200, 80), (255, 0, 0, 255))
+    out = resize_lanczos(src, (100, 40))
+    assert out.size == (100, 40)
+    assert out.getpixel((50, 20)) == (255, 0, 0, 255)

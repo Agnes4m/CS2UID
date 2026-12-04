@@ -1,6 +1,7 @@
 """主页卡片共用的绘图部件: 顶部横幅 / 分数曲线 / 雷达图"""
 
 import math
+from collections.abc import Sequence
 
 from PIL import Image, ImageDraw
 
@@ -61,8 +62,8 @@ def draw_score_chart(
     img: Image.Image,
     panel: tuple[int, int, int, int],
     plot: tuple[int, int, int, int],
-    scores: list[int],
-    dates: list[str],
+    scores: Sequence[float],
+    dates: Sequence[str],
     label_every: int = 3,
     max_date_labels: int = 6,
 ) -> None:
@@ -143,7 +144,7 @@ def draw_score_chart(
             anchor = "mb"
         draw.text(
             label_pos,
-            str(ordered[index]),
+            f"{ordered[index]:.0f}",
             (255, 255, 255, 255),
             csgo_font_18,
             anchor,

@@ -26,6 +26,7 @@ from .utils import (
     fit_text,
     format_ratio,
     mask_steam_id,
+    resize_lanczos,
 )
 
 _PLACEHOLDER_SIZE = (200, 600)
@@ -116,7 +117,7 @@ def _render_csgo_info_img(
 
     # 背景图
     img = _open_rgba(TEXTURE / "base" / "bg.jpg")
-    img_bg = _open_rgba(TEXTURE / "bg" / "1.jpg").resize((1000, 2400))
+    img_bg = resize_lanczos(_open_rgba(TEXTURE / "bg" / "1.jpg"), (1000, 2400))
     img_bg_out = create_background(img_bg)
     img.paste(img_bg_out, (0, 0), img_bg_out)
 
@@ -139,8 +140,8 @@ def _render_csgo_info_img(
     # 主信息
     main2_img = _open_rgba(TEXTURE / "base" / "base_bg.png")
     if detail["stars"] < 10:
-        rank_img = _open_rgba(TEXTURE / "base" / "rank_logo.png").resize(
-            (120, 120)
+        rank_img = resize_lanczos(
+            _open_rgba(TEXTURE / "base" / "rank_logo.png"), (120, 120)
         )
         rank_draw = ImageDraw.Draw(rank_img)
         rank_draw.text(
@@ -154,7 +155,9 @@ def _render_csgo_info_img(
         else:
             pj_img = "1.png"
 
-        rank_img = _open_rgba(TEXTURE / "rank" / pj_img).resize((100, 120))
+        rank_img = resize_lanczos(
+            _open_rgba(TEXTURE / "rank" / pj_img), (100, 120)
+        )
 
     easy_paste(main2_img, rank_img, (100, 100), "cc")
     if detail["stars"] > 0:
@@ -257,12 +260,15 @@ def _render_csgo_info_img(
         usr_map = detail["hotMaps"][i]
 
         map_img = _pick_image(downloaded_images, usr_map["mapImage"])
-        map_img = map_img.resize((470, 180))
+        map_img = resize_lanczos(
+            _pick_image(downloaded_images, usr_map["mapImage"]), (470, 180)
+        )
         new_alpha = Image.new("L", map_img.size, 90)
         map_img = Image.merge("RGBA", (map_img.split()[:3] + (new_alpha,)))
 
-        map_logo = _pick_image(downloaded_images, usr_map["mapLogo"])
-        map_logo = map_logo.resize((50, 50))
+        map_logo = resize_lanczos(
+            _pick_image(downloaded_images, usr_map["mapLogo"]), (50, 50)
+        )
         easy_paste(map_img, map_logo, (40, 60), "cc")
         map_draw = ImageDraw.Draw(map_img)
         map_draw.text(
@@ -304,12 +310,16 @@ def _render_csgo_info_img(
     for i in range(min(8, len(detail["hotWeapons2"]))):
         usr_weapon = detail["hotWeapons2"][i]
 
-        base_img = _open_rgba(TEXTURE / "base" / "weapon_bg.png").resize(
-            (500, 110)
+        base_img = resize_lanczos(
+            _open_rgba(TEXTURE / "base" / "weapon_bg.png"), (500, 110)
         )
-        weapon_img = _pick_image(downloaded_images, usr_weapon["image"])
-        weapon_img = weapon_img.resize(
-            (int(weapon_img.size[0] * 0.2), int(weapon_img.size[1] * 0.2))
+        weapon_raw = _pick_image(downloaded_images, usr_weapon["image"])
+        weapon_img = resize_lanczos(
+            weapon_raw,
+            (
+                max(1, int(weapon_raw.size[0] * 0.2)),
+                max(1, int(weapon_raw.size[1] * 0.2)),
+            ),
         )
         easy_paste(base_img, weapon_img, (100, 70), "cc")
 
@@ -324,7 +334,7 @@ def _render_csgo_info_img(
         first_shot = usr_weapon["firstShotAccuracy"]
         headshot_rate = usr_weapon["headshotRate"]
         # 贴图烘焙的三个标签依次是 击杀数 / 首发命中 / 击杀时间
-        columns: list[tuple[int, str]] = [
+        weapon_columns: list[tuple[int, str]] = [
             (204, str(usr_weapon["killNum"])),
             (
                 283,
@@ -334,7 +344,7 @@ def _render_csgo_info_img(
             ),
             (373, f"{usr_weapon['avgTimeToKill']}ms"),
         ]
-        for x, value in columns:
+        for x, value in weapon_columns:
             weapon_draw.text(
                 (x, 58), value, (255, 255, 255, 255), csgo_font_22, "mm"
             )
