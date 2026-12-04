@@ -1,4 +1,3 @@
-import math
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -10,12 +9,31 @@ from gsuid_core.utils.image.image_tools import draw_pic_with_ring, easy_paste
 
 from ..utils.api.models import UserDetailData
 from ..utils.csgo_api import pf_api
-from ..utils.csgo_font import csgo_font_20, csgo_font_30, csgo_font_42
+from ..utils.csgo_font import (
+    csgo_font_18,
+    csgo_font_20,
+    csgo_font_22,
+    csgo_font_26,
+    csgo_font_30,
+    csgo_font_42,
+)
 from ..utils.error_reply import get_error, not_msg
 from .csgo_path import TEXTURE
-from .utils import assign_rank, batch_download_images, mask_steam_id
+from .panels import draw_banner, draw_radar, draw_score_chart
+from .utils import (
+    assign_rank,
+    batch_download_images,
+    fit_text,
+    format_ratio,
+    mask_steam_id,
+)
 
 _PLACEHOLDER_SIZE = (200, 600)
+_CHART_PANEL = (40, 1968, 620, 2336)
+_CHART_PLOT = (100, 2010, 600, 2290)
+_RADAR_PANEL = (640, 1968, 960, 2336)
+_MAX_DATE_LABELS = 4
+_SCORE_LABEL_EVERY = 3
 
 
 async def get_csgo_info_img(uid: str, season: str = "") -> str | bytes:
@@ -143,7 +161,7 @@ def _render_csgo_info_img(
         star_num = ImageDraw.Draw(main2_img)
         star_num.text(
             (102, 180),
-            f"⭐ x {detail['stars']}",
+            f"★ x {detail['stars']}",
             (255, 255, 255, 255),
             csgo_font_30,
             "mm",
@@ -245,49 +263,34 @@ def _render_csgo_info_img(
 
         map_logo = _pick_image(downloaded_images, usr_map["mapLogo"])
         map_logo = map_logo.resize((50, 50))
-        easy_paste(map_img, map_logo, (40, 100), "cc")
+        easy_paste(map_img, map_logo, (40, 60), "cc")
         map_draw = ImageDraw.Draw(map_img)
         map_draw.text(
-            (110, 100),
-            usr_map["mapName"],
+            (72, 60),
+            fit_text(usr_map["mapName"], csgo_font_20, 115),
             (255, 255, 255, 255),
             csgo_font_20,
-            "mm",
+            "lm",
         )
-        map_draw.text(
-            (180, 80),
-            str(usr_map["totalMatch"]),
-            (255, 255, 255, 255),
-            csgo_font_30,
-            "mm",
-        )
-        map_draw.text((180, 120), "场次", "white", csgo_font_20, "mm")
         total_match = usr_map["totalMatch"]
         avg_win = usr_map["winCount"] / total_match if total_match else 0.0
-        map_draw.text(
-            (260, 80),
-            f"{avg_win * 100:.1f}%",
-            (255, 255, 255, 255),
-            csgo_font_30,
-            "mm",
-        )
-        map_draw.text(
-            (260, 120), "胜率", (255, 255, 255, 255), csgo_font_20, "mm"
-        )
         avg_rat = usr_map["ratingSum"] / total_match if total_match else 0.0
         adr = usr_map["totalAdr"] / total_match if total_match else 0.0
-        map_draw.text(
-            (380, 80),
-            f"{avg_rat:.2f} / {adr:.0f}",
-            (255, 255, 255, 255),
-            csgo_font_30,
-            "mm",
-        )
-        map_draw.text(
-            (380, 120), "RT/ADR", (255, 255, 255, 255), csgo_font_20, "mm"
-        )
+        columns: list[tuple[int, str, str]] = [
+            (168, str(total_match), "场次"),
+            (252, format_ratio(avg_win), "胜率"),
+            (340, f"{avg_rat:.2f}", "RT"),
+            (425, f"{adr:.0f}", "ADR"),
+        ]
+        for x, value, label in columns:
+            map_draw.text(
+                (x, 80), value, (255, 255, 255, 255), csgo_font_26, "mm"
+            )
+            map_draw.text(
+                (x, 120), label, (255, 255, 255, 255), csgo_font_18, "mm"
+            )
         site_x = 20 if i % 2 == 0 else 520
-        site_y = 1090 + 200 * (i // 2 - 1)
+        site_y = 890 + 200 * (i // 2)
         img.paste(map_img, (site_x, site_y), map_img)
 
     # 武器信息表
@@ -312,178 +315,67 @@ def _render_csgo_info_img(
 
         weapon_draw = ImageDraw.Draw(base_img)
         weapon_draw.text(
-            (77, 17),
-            usr_weapon["nameZh"],
+            (77, 20),
+            fit_text(usr_weapon["nameZh"], csgo_font_18, 108),
             (255, 255, 255, 255),
-            csgo_font_20,
-            "mm",
-        )
-        weapon_draw.text(
-            (204, 60),
-            str(usr_weapon["killNum"]),
-            (255, 255, 255, 255),
-            csgo_font_20,
-            "mm",
-        )
-        weapon_draw.text(
-            (375, 60),
-            f"{usr_weapon['avgTimeToKill']}ms",
-            (255, 255, 255, 255),
-            csgo_font_20,
+            csgo_font_18,
             "mm",
         )
         first_shot = usr_weapon["firstShotAccuracy"]
-        weapon_draw.text(
-            (285, 60),
-            f"{first_shot * 100:.2f}%" if first_shot is not None else "N/A",
-            (255, 255, 255, 255),
-            csgo_font_20,
-            "mm",
-        )
-        spray = usr_weapon["sprayAccuracy"]
-        weapon_draw.text(
-            (285, 60),
-            f"{spray * 100:.2f}%" if spray is not None else "N/A",
-            (255, 255, 255, 255),
-            csgo_font_20,
-            "mm",
-        )
         headshot_rate = usr_weapon["headshotRate"]
+        # 贴图烘焙的三个标签依次是 击杀数 / 首发命中 / 击杀时间
+        columns: list[tuple[int, str]] = [
+            (204, str(usr_weapon["killNum"])),
+            (
+                283,
+                f"{first_shot * 100:.1f}%"
+                if first_shot is not None
+                else "N/A",
+            ),
+            (373, f"{usr_weapon['avgTimeToKill']}ms"),
+        ]
+        for x, value in columns:
+            weapon_draw.text(
+                (x, 58), value, (255, 255, 255, 255), csgo_font_22, "mm"
+            )
         weapon_draw.text(
-            (430, 31),
-            f"{headshot_rate * 100:.2f}" if headshot_rate is not None else "0",
+            (470, 31),
+            f"{headshot_rate * 100:.1f}%"
+            if headshot_rate is not None
+            else "N/A",
             (255, 255, 255, 255),
             csgo_font_20,
-            "mm",
+            "rm",
         )
 
         site_x = 0 if i % 2 == 0 else 500
         site_y = 1510 + 120 * (i // 2 - 1)
         img.paste(base_img, (site_x, site_y), base_img)
 
-    # 天梯段位
-    main4_img = _open_rgba(TEXTURE / "base" / "banner.png")
-    main4_draw = ImageDraw.Draw(main4_img)
-    main4_draw.text((50, 10), "分数曲线", (255, 255, 255, 255), csgo_font_42)
-    img.paste(main4_img, (0, 1880), main4_img)
-
-    score_list = detail["historyScores"]
-    if len(score_list) > 1:
-        score_list = score_list[:10]
-        max_score = max(score_list)
-        min_score = min(score_list)
-
-        y_start = (min_score // 10) * 10
-        y_end = ((max_score // 10) + 1) * 10
-
-        width = 700
-        height = 480
-        padding = 100
-        img_line = Image.new("RGBA", (width, height), (255, 255, 255, 0))
-        draw = ImageDraw.Draw(img_line)
-        scale = (height - 2 * padding) / (y_end - y_start)
-
-        draw.line(
-            [(padding, height - padding), (width - padding, height - padding)],
-            fill="black",
-        )
-        draw.line(
-            [(padding, padding), (padding, height - padding)], fill="black"
-        )
-
-        for i in range(y_start, y_end + 1, 10):
-            y = height - padding - (i - y_start) * scale
-            draw.line([(padding - 5, y), (padding, y)], fill="black")
-            draw.text(
-                (padding - 50, y - 15), str(i), fill="white", font=csgo_font_20
-            )
-
-        for i in range(len(score_list)):
-            x = padding + i * (width - 2 * padding) / (len(score_list) - 1)
-            draw.line(
-                [(x, height - padding), (x, height - padding + 5)],
-                fill="black",
-            )
-            draw.text(
-                (x - 10, height - padding + 10),
-                str(i),
-                fill="white",
-                font=csgo_font_20,
-            )
-
-        curve_points: list[tuple[float, float]] = []
-        for i, score in enumerate(reversed(score_list)):
-            x = padding + i * (width - 2 * padding) / (len(score_list) - 1)
-            y = height - padding - (score - y_start) * scale
-            curve_points.append((x, y))
-
-            draw.ellipse((x - 6, y - 6, x + 6, y + 6), fill="blue")
-            draw.text(
-                (x - 15, y - 30), str(score), fill="white", font=csgo_font_20
-            )
-
-        draw.line(curve_points, fill="yellow", width=3)
-        img.paste(img_line, (0, 1900), img_line)
+    # 分数曲线
+    draw_banner(img, "分数曲线", 1880)
+    draw_score_chart(
+        img,
+        _CHART_PANEL,
+        _CHART_PLOT,
+        detail["historyScores"],
+        detail["historyDates"],
+        label_every=_SCORE_LABEL_EVERY,
+        max_date_labels=_MAX_DATE_LABELS,
+    )
 
     # 五数据图
-    filtered_data = {
-        "枪法": detail["shot"],
-        "致胜": detail["victory"],
-        "突破": detail["breach"],
-        "狙杀": detail["snipe"],
-        "道具": detail["prop"],
-    }
-    width = 400
-    height = 400
-    padding = 50
-    center = (width // 2, height // 2)
-    radius = 100  # 半径
-
-    five_img = Image.new("RGBA", (width, height), (255, 255, 255, 0))
-    draw = ImageDraw.Draw(five_img)
-
-    num_vars = len(filtered_data)
-    angle = 2 * math.pi / num_vars
-    radar_points: list[tuple[float, float]] = []
-
-    for i, (_label, value) in enumerate(filtered_data.items()):
-        x = center[0] + radius * (value / 10) * math.cos(
-            i * angle - math.pi / 2
-        )
-        y = center[1] + radius * (value / 10) * math.sin(
-            i * angle - math.pi / 2
-        )
-        radar_points.append((x, y))
-
-        draw.line([center, (x, y)], fill="black", width=2)
-
-    template_points: list[tuple[float, float]] = []
-    for i in range(num_vars):
-        x = center[0] + radius * math.cos(i * angle - math.pi / 2)
-        y = center[1] + radius * math.sin(i * angle - math.pi / 2)
-        template_points.append((x, y))
-
-    draw.polygon(template_points, fill=(200, 200, 200, 255), outline="black")
-
-    draw.polygon(radar_points, fill=(135, 206, 250, 128), outline="blue")
-
-    draw.line(radar_points + [radar_points[0]], fill="blue", width=2)
-
-    for i, (_label, value) in enumerate(filtered_data.items()):
-        x = center[0] + (radius + 30) * math.cos(i * angle - math.pi / 2)
-        y = center[1] + (radius + 30) * math.sin(i * angle - math.pi / 2)
-
-        text = f"{value:.2f}\n{_label}"
-
-        text_size = draw.textbbox((0, 0), text, font=csgo_font_20)
-        text_width = text_size[2] - text_size[0]
-        text_height = text_size[3] - text_size[1]
-
-        text_x = x - text_width / 2
-        text_y = y - text_height / 2
-
-        draw.text((text_x, text_y), text, fill="white", font=csgo_font_20)
-    img.paste(five_img, (600, 1950), five_img)
+    draw_radar(
+        img,
+        _RADAR_PANEL,
+        [
+            ("枪法", detail["shot"]),
+            ("致胜", detail["victory"]),
+            ("突破", detail["breach"]),
+            ("狙杀", detail["snipe"]),
+            ("道具", detail["prop"]),
+        ],
+    )
 
     # 底
     img_up = _open_rgba(TEXTURE / "base" / "footer.png")
@@ -527,7 +419,7 @@ def add_summary_and_stars(
         st_draw = ImageDraw.Draw(st_img)
         st_draw.text(
             (118, 24),
-            f"⭐: {st_text}个",
+            f"★ {st_text}个",
             (255, 255, 255, 255),
             csgo_font_30,
             "mm",

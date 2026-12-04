@@ -2,11 +2,15 @@
 
 import pytest
 
+from CS2UID.csgo_info.panels import nice_step
 from CS2UID.csgo_info.utils import (
     assign_rank,
+    fit_text,
+    format_ratio,
     rank_to_color,
     score_to_color,
 )
+from CS2UID.utils.csgo_font import csgo_font_20
 from CS2UID.utils.platform import _parse_s_value as parse_s_value
 
 
@@ -103,3 +107,25 @@ async def test_score_to_color():
     assert await score_to_color(1.0, 2.0, 1.0) == "blue"
     assert await score_to_color(0.0, 2.0, 1.0) == "red"
     assert await score_to_color(0.5, 2.0, 1.0) == "black"
+
+
+def test_format_ratio():
+    assert format_ratio(0.435) == "43.5%"
+    assert format_ratio(0.01) == "1.0%"
+    assert format_ratio(0) == "0.0%"
+
+
+def test_fit_text_keeps_short_text():
+    assert fit_text("AK47", csgo_font_20, 200) == "AK47"
+
+
+def test_fit_text_truncates_long_text():
+    fitted = fit_text("非常非常非常长的地图名称示例", csgo_font_20, 60)
+    assert fitted.endswith("…")
+    assert csgo_font_20.getlength(fitted) <= 60
+
+
+def test_nice_step_picks_readable_unit():
+    assert nice_step(10) == 2
+    assert nice_step(1400) == 500
+    assert nice_step(0) == 10

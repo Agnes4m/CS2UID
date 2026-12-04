@@ -45,6 +45,23 @@ def _get_font(size: int) -> ImageFont.FreeTypeFont:
     return core_font(size)
 
 
+def fit_text(text: str, font: ImageFont.FreeTypeFont, max_width: int) -> str:
+    """超宽文本按省略号截断, 避免溢出底图"""
+    if font.getlength(text) <= max_width:
+        return text
+    clipped = text
+    while len(clipped) > 1:
+        clipped = clipped[:-1]
+        if font.getlength(f"{clipped}…") <= max_width:
+            return f"{clipped}…"
+    return text[:1]
+
+
+def format_ratio(value: float) -> str:
+    """0-1 的比率统一格式化成百分比"""
+    return f"{value * 100:.1f}%"
+
+
 def _image_semaphore() -> asyncio.Semaphore:
     """取当前事件循环的图片下载信号量, 同一进程共用一份限流。"""
     loop = asyncio.get_running_loop()
